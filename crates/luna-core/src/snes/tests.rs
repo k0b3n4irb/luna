@@ -2023,6 +2023,233 @@ fn a_burst_cut_at_the_gate_edge_costs_what_the_lump_costs() {
     }
 }
 
+/// A 16-byte CGRAM DMA (`$2122`, mode 0) of the ramp `1..=16` to `CGADD`
+/// `$40`, started on `line` once `from_mclk` is passed, after `pad` NOPs (the
+/// pad slides the burst against the line, 6 to 16 master clocks a NOP), with
+/// `inidisp` in `$2100` and the DMA trace on. The CGRAM entries `$40..$48`
+/// hold `$7E7E` before the burst.
+fn dma_cgram_from(line: u16, from_mclk: u32, pad: usize, inidisp: u8) -> Snes {
+    dma_cgram_to(line, from_mclk, pad, inidisp, 0x40)
+}
+
+/// [`dma_cgram_from`] aimed at `CGADD` `cgadd`.
+fn dma_cgram_to(line: u16, from_mclk: u32, pad: usize, inidisp: u8, cgadd: u8) -> Snes {
+    const TRIGGER: u16 = 0x8040;
+    let mut rom = demo_lorom().rom;
+    let setup: &[u8] = &[
+        0xA9, inidisp, 0x8D, 0x00, 0x21, // LDA #inidisp ; STA $2100
+        0xA9, cgadd, 0x8D, 0x21, 0x21, // LDA #cgadd ; STA $2121 (CGADD)
+        0xA9, 0x00, 0x8D, 0x00, 0x43, // LDA #$00 ; STA $4300 (mode 0, A to B)
+        0xA9, 0x22, 0x8D, 0x01, 0x43, // LDA #$22 ; STA $4301 ($2122)
+        0xA9, 0x00, 0x8D, 0x02, 0x43, // LDA #$00 ; STA $4302
+        0xA9, 0x90, 0x8D, 0x03, 0x43, // LDA #$90 ; STA $4303
+        0xA9, 0x00, 0x8D, 0x04, 0x43, // LDA #$00 ; STA $4304 (bank 0)
+        0xA9, 0x10, 0x8D, 0x05, 0x43, // LDA #$10 ; STA $4305 (16 bytes)
+        0xA9, 0x00, 0x8D, 0x06, 0x43, // LDA #$00 ; STA $4306
+        0x80, 0xFE, // BRA *
+    ];
+    rom[..setup.len()].copy_from_slice(setup);
+    let mut trigger = vec![0xEA; pad];
+    trigger.extend_from_slice(&[
+        0xA9, 0x01, // LDA #$01
+        0x8D, 0x0B, 0x42, // STA $420B
+        0xEA, 0xEA, 0xEA, 0xEA, // NOP x4 (the edge runs before the next access)
+        0xDB, // STP
+    ]);
+    let at = usize::from(TRIGGER - 0x8000);
+    rom[at..at + trigger.len()].copy_from_slice(&trigger);
+    for i in 0..16usize {
+        rom[0x1000 + i] = i as u8 + 1;
+    }
+    let mut snes = Snes::from_cartridge(Cartridge::from_bytes(rom).unwrap());
+    snes.reset();
+    snes.dma.enable_dma_trace(10_000);
+    for i in 0..16u16 {
+        snes.ppu.cgram.poke(u16::from(cgadd) * 2 + i, 0x7E);
+    }
+    for _ in 0..4_000_000 {
+        snes.step();
+        if snes.ppu_line == line && snes.mcycles_in_line > from_mclk && snes.cpu.pc < TRIGGER {
+            break;
+        }
+    }
+    assert_eq!(snes.ppu_line, line, "positioned on the start line");
+    snes.cpu.pc = TRIGGER;
+    for _ in 0..(pad + 40) {
+        if snes.cpu.stopped {
+            break;
+        }
+        snes.step();
+    }
+    assert!(snes.cpu.stopped, "the trigger ran to its STP");
+    snes
+}
+
+/// What the console does with the CGRAM words of [`dma_cgram_from`]: word
+/// `w` is committed by its high byte `2w+1`, which lands at the end of its
+/// 8-clock slot (the trace stamps the slot's start); it is redirected away
+/// from `CGADD` when that clock is a picture line, screen on, dots 22..274.
+/// Returns `(redirected words, words that landed on CGADD)` and asserts they
+/// are the same set. The count of high bytes on each side of the gate edges
+/// goes back to the caller.
+fn cgram_burst_verdict(snes: &mut Snes) -> (Vec<bool>, Vec<bool>) {
+    let events: Vec<_> = snes
+        .dma
+        .take_dma_trace()
+        .into_iter()
+        .filter(|e| e.b_offset == 0x22)
+        .collect();
+    assert_eq!(events.len(), 16);
+    let gated: Vec<bool> = (0..8)
+        .map(|w| {
+            let e = &events[2 * w + 1];
+            let (mut l, mut h) = (e.line, u32::from(e.hclock) + 8);
+            if h >= 1364 {
+                h -= 1364;
+                l += 1;
+            }
+            l < 225 && !e.force_blank && (22..274).contains(&(h / 4))
+        })
+        .collect();
+    let landed: Vec<bool> = (0..8u16)
+        .map(|w| {
+            let lo = snes.ppu.cgram.peek(0x80 + 2 * w);
+            let hi = snes.ppu.cgram.peek(0x81 + 2 * w);
+            (lo, hi) == (2 * w as u8 + 1, 2 * w as u8 + 2)
+        })
+        .collect();
+    (gated, landed)
+}
+
+/// The CGRAM gate is the byte's own clock, not the burst's start: a burst
+/// started at the end of a picture line has words on the next line, lost to
+/// the PPU's fetch from dot 22 (H 88) and landing before it.
+#[test]
+fn a_cgram_byte_is_gated_at_its_own_clock_across_a_line() {
+    let (mut straddled, mut redirected_next_line) = (0, 0);
+    for pad in 0..14 {
+        let mut snes = dma_cgram_from(100, 1230, pad, 0x0F);
+        let (gated, landed) = cgram_burst_verdict(&mut snes);
+        for w in 0..8 {
+            assert_eq!(landed[w], !gated[w], "pad {pad}: word {w}");
+        }
+        if gated.iter().any(|&g| g) && landed.iter().any(|&l| l) {
+            straddled += 1;
+        }
+        redirected_next_line += gated.iter().filter(|&&g| g).count();
+    }
+    assert!(
+        straddled > 0 && redirected_next_line > 0,
+        "the sweep never put a word on each side of H 88 of the next line"
+    );
+}
+
+/// The other gate edge, inside a line: H 1096 (dot 274) ends the fetch.
+#[test]
+fn a_cgram_byte_at_the_1096_edge_lands_from_dot_274() {
+    let mut straddled = 0;
+    for pad in 0..14 {
+        let mut snes = dma_cgram_from(100, 880, pad, 0x0F);
+        let (gated, landed) = cgram_burst_verdict(&mut snes);
+        for w in 0..8 {
+            assert_eq!(landed[w], !gated[w], "pad {pad}: word {w}");
+        }
+        // Gated words come first (before the edge), landed ones after.
+        if gated.iter().any(|&g| g) && landed.iter().any(|&l| l) {
+            assert!(
+                gated.windows(2).all(|w| w[0] || !w[1]),
+                "pad {pad}: {gated:?}"
+            );
+            straddled += 1;
+        }
+    }
+    assert!(straddled > 0, "the sweep never straddled H 1096");
+}
+
+/// The first `$2122` byte of the trace is one slot after the edge and the
+/// channel start (the preamble sits before them).
+#[test]
+fn the_cgram_burst_is_stamped_slot_by_slot() {
+    let mut snes = dma_cgram_from(100, 400, 0, 0x0F);
+    let events: Vec<_> = snes
+        .dma
+        .take_dma_trace()
+        .into_iter()
+        .filter(|e| e.b_offset == 0x22)
+        .collect();
+    assert_eq!(events.len(), 16);
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[1].hclock - w[0].hclock == 8 && w[1].line == w[0].line),
+        "one 8-master-clock slot per byte"
+    );
+}
+
+/// Cut at the line or run as a lump, the burst is charged the same.
+#[test]
+fn a_cut_cgram_burst_costs_what_the_lump_costs() {
+    for pad in [0, 3, 7] {
+        let cut = dma_cgram_from(100, 1230, pad, 0x0F);
+        let lump = dma_cgram_from(100, 1230, pad, 0x8F);
+        assert_eq!(
+            (cut.total_mclk, cut.ppu_line, cut.mcycles_in_line),
+            (lump.total_mclk, lump.ppu_line, lump.mcycles_in_line),
+            "pad {pad}: the cut burst ends where the lump ends"
+        );
+    }
+}
+
+/// A burst started inside the line recolours the backdrop (entry 0, where the
+/// redirect lands) from the clock of its first committed word, not from the
+/// burst's start: the pixels before that word keep the old palette.
+#[test]
+fn a_cgram_burst_recolours_the_row_from_its_first_word_not_its_start() {
+    let mut snes = dma_cgram_to(100, 200, 0, 0x0F, 0);
+    let events: Vec<_> = snes
+        .dma
+        .take_dma_trace()
+        .into_iter()
+        .filter(|e| e.b_offset == 0x22)
+        .collect();
+    let (start, first_word) = (
+        u32::from(events[0].hclock) / 4,
+        (u32::from(events[1].hclock) + 8) / 4,
+    );
+    assert_eq!(events[1].line, 100);
+    let w = luna_ppu::FRAME_W;
+    let old = snes.ppu.framebuffer[98 * w];
+    let row = &snes.ppu.framebuffer[99 * w..100 * w];
+    let first_changed = row
+        .iter()
+        .position(|p| *p != old)
+        .expect("the row recolours") as u32;
+    eprintln!("start dot {start}, first word dot {first_word}, first changed x {first_changed}");
+    assert!(
+        first_changed >= first_word,
+        "x {first_changed}: before the first word (dot {first_word}, burst start dot {start})"
+    );
+}
+
+/// A burst whose words land past the end of the line it started on flushes
+/// that line whole, in the old palette: the words go to entry 0, the backdrop
+/// of every pixel of the row, and none of them recolours the row.
+#[test]
+fn a_cgram_burst_past_the_line_end_keeps_the_line_in_the_old_palette() {
+    let snes = dma_cgram_to(100, 1230, 0, 0x0F, 0);
+    assert_eq!(
+        snes.ppu.cgram.peek(0),
+        1,
+        "the burst wrote entry 0 (backdrop changed)"
+    );
+    // Line 100 is framebuffer row 99 (hardware line origin).
+    let w = luna_ppu::FRAME_W;
+    let row = |y: usize| snes.ppu.framebuffer[y * w..(y + 1) * w].to_vec();
+    let r = row(99);
+    assert!(r.iter().all(|p| *p == r[0]), "a flat backdrop row");
+    assert_eq!(r, row(98), "the same backdrop as the line before");
+}
+
 /// `luna strict` R1 rises on the bytes the console loses, at their line, not
 /// at the line the burst started on.
 #[test]

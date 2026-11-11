@@ -35,6 +35,14 @@ Not compared against ares in this release (no ares binary was available).
   column of `--frames-out`), the DRAM refresh that fell while the CPU was parked in `WAI` / `STP`.
   `idle_mclk + refresh_in_wai_mclk` is the time parked; `idle_mclk` keeps its meaning.
 - docs: the PPU grade reads B+ (was A) until a hardware reference judges it; "pixel-exact" now says it agrees with the corpus reference PNGs, which are emulator captures of unverified provenance, and the open findings (`color_hicolor_1792` vs Mesen2 and ares, per-byte CGRAM gate, three unexplained PNG exceptions) are listed in the scorecard row.
+- A DMA'd CGRAM (`$2122`) byte is gated and flushed at its own master clock, not at the burst's
+  start: ares steps 8 clocks per byte and writes at the end of the slot (byte i at P + 8 (i + 1)),
+  Mesen2 agrees. A palette upload that runs over the end of a picture line is now cut at the line,
+  so the words that land on the next line from dot 22 (H 88) to dot 274 (H 1096) are redirected
+  to the PPU's fetch like a CPU write, and the line it started on is drawn whole in the old
+  palette. Cost unchanged (same end clock as the lump). Residual: the DRAM refresh is not in the
+  fast-path beam (hdma_ares_audit row 20).
+
 - `luna race-sweep ROM --from SPEC --to SPEC --until-pc SPEC|--until-frame N --compare SPEC[:COUNT]`
   (`--kind nmi|irq|both`, `--hit`, `--warm-until-pc` / `--warm-hit` / `--warm-frames`, `--until-hit`,
   `--max-steps`, `--jobs`, `--json`, `--out`, `--fail-on-race`), MCP `race_sweep`, `luna-api`

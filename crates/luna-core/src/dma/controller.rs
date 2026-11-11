@@ -115,6 +115,9 @@ pub struct MdmaPlan {
     pub bytes: u64,
     /// Some A to B channel writes OAM, VRAM or CGRAM data.
     pub gated_port: bool,
+    /// Some A to B channel writes CGRAM data (`$2122`): its bytes land at
+    /// their own dot, so a burst over a picture line boundary is cut there.
+    pub cgram_port: bool,
 }
 
 /// Resume state for a segmented sync DMA (Phase 5). The per-channel
@@ -209,6 +212,12 @@ impl Dma {
                     .pattern()
                     .iter()
                     .any(|off| matches!(c.bbad.wrapping_add(*off), 0x04 | 0x18 | 0x19 | 0x22));
+                plan.cgram_port |= c
+                    .params
+                    .mode
+                    .pattern()
+                    .iter()
+                    .any(|off| c.bbad.wrapping_add(*off) == 0x22);
             }
         }
         plan

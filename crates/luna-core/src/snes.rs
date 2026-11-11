@@ -2453,6 +2453,8 @@ struct ByteBeam {
     vblank_start: u16,
     /// Walked through a line whose picture gate differs from the first one's.
     crossed: bool,
+    /// Walked over a line boundary that has a picture line on one side.
+    line_crossed: bool,
 }
 
 impl ByteBeam {
@@ -2474,6 +2476,7 @@ impl ByteBeam {
                 break;
             }
             self.hclock -= period;
+            let left_picture = self.picture(self.line);
             self.line += 1;
             if self.line >= self.lines {
                 self.line = 0;
@@ -2481,6 +2484,9 @@ impl ByteBeam {
             }
             if self.picture(self.line) != first {
                 self.crossed = true;
+            }
+            if left_picture || self.picture(self.line) {
+                self.line_crossed = true;
             }
         }
     }
@@ -2582,6 +2588,15 @@ impl DmaBusView<'_> {
         } else {
             log.clear();
         }
+    }
+
+    /// Where the beam stands when the byte being written lands: the burst's
+    /// walker (one slot behind, `tick` charges the byte after its write)
+    /// moved on by that slot. HDMA bytes do not move.
+    const fn write_instant_beam(&self) -> ByteBeam {
+        let mut wb = self.beam;
+        wb.advance(8);
+        wb
     }
 
     /// Strict mode: journal a DMA / HDMA access to PPU register `offset`
@@ -2724,16 +2739,32 @@ impl DmaBus for DmaBusView<'_> {
             // line's pixels used the PRE-DMA palette — without this flush
             // the line-end render saw the post-DMA colours (one DMA batch
             // too new; wrong on every line whose pixels use entries its
-            // own HBlank DMA rewrites). `trace_line`/`trace_hclock` are
-            // the burst-start stamps — byte-level clock advance within a
-            // burst is below the whole-line renderer's floor.
+            // own HBlank DMA rewrites). A CGRAM byte is flushed at its OWN
+            // clock (the write-instant beam, below); the other ports keep
+            // the burst-start stamps, byte-level clock advance for them is
+            // below the whole-line renderer's floor.
             if b_offset < 0x34 && !self.trace_blank {
-                let dot = (self.trace_hclock / 4).min(luna_ppu::FRAME_W as u16);
-                self.ppu.flush_partial_scanline(
-                    self.trace_line,
-                    dot,
-                    luna_ppu::RenderOptions::default(),
-                );
+                let (line, dot) = if b_offset == luna_ppu::register::CGDATA {
+                    let wb = self.write_instant_beam();
+                    if (wb.frame, wb.line) == (self.trace_frame, self.trace_line) {
+                        (
+                            self.trace_line,
+                            (wb.hclock / 4).min(luna_ppu::FRAME_W as u32) as u16,
+                        )
+                    } else {
+                        // The byte lands past the end of the line the
+                        // scheduler is on: commit that line whole. The next
+                        // line is the segmented walk's, never flushed here.
+                        (self.trace_line, luna_ppu::FRAME_W as u16)
+                    }
+                } else {
+                    (
+                        self.trace_line,
+                        (self.trace_hclock / 4).min(luna_ppu::FRAME_W as u16),
+                    )
+                };
+                self.ppu
+                    .flush_partial_scanline(line, dot, luna_ppu::RenderOptions::default());
             }
             // The picture gate for a DMA'd CGRAM byte (ares `writeCGRAM`):
             // a burst that lands mid-picture is redirected like a CPU
@@ -2741,11 +2772,17 @@ impl DmaBus for DmaBusView<'_> {
             // (`trace_blank` is the VBlank stamp; the display gate also
             // needs INIDISP forced blank — SMW uploads its palette by DMA
             // at picture lines with the screen blanked.)
+            //
+            // The gate is the byte's own clock: ares steps 8 master clocks
+            // per byte and writes at the end of its slot (byte i at
+            // P + 8 (i + 1)), Mesen2 agrees. luna's beam is one slot early
+            // when the write happens (`tick` runs after it), hence the
+            // `advance(8)` of `write_instant_beam`.
             if b_offset == luna_ppu::register::CGDATA {
-                self.ppu.active_display = self.trace_line
-                    < vblank_start_line(self.ppu.setini & 0x04 != 0)
+                let wb = self.write_instant_beam();
+                self.ppu.active_display = wb.line < vblank_start_line(self.ppu.setini & 0x04 != 0)
                     && (self.ppu.inidisp & 0x80) == 0;
-                self.ppu.beam_dot = self.trace_hclock / 4;
+                self.ppu.beam_dot = (wb.hclock / 4) as u16;
             }
             // The picture gate of an OAM / VRAM data byte (ares `writeOAM`
             // / `writeVRAM`, Mesen2 `SnesPpu`): the screen on and the line
@@ -3532,6 +3569,7 @@ impl SnesBus<'_> {
             last_channel,
             vblank_start: self.vblank_start_line(),
             crossed: false,
+            line_crossed: false,
         };
         beam.advance(offset);
         beam
@@ -3557,7 +3595,10 @@ impl SnesBus<'_> {
         let margin = lines * u64::from(DRAM_REFRESH_CYCLES);
         let mut beam = self.byte_beam(0, true, 0xFF);
         beam.advance(u32::try_from(cost + margin).unwrap_or(u32::MAX));
-        beam.crossed
+        // A CGRAM byte lands in the palette at its own dot, and the line it
+        // lands on is drawn with it: a burst that walks over a line boundary
+        // of the picture needs the scheduler between its bytes.
+        beam.crossed || (plan.cgram_port && beam.line_crossed)
     }
 
     /// The exact horizontal master-clock position within the current scanline
