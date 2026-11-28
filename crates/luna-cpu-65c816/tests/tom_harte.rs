@@ -156,8 +156,15 @@ fn read_cases(path: &std::path::Path) -> Vec<u8> {
     if path.extension().is_none_or(|e| e != "gz") {
         return bytes;
     }
-    let mut json = Vec::new();
-    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut json)
+    // The gzip trailer ends with the inflated size: allocate once and fill.
+    // Growing a Vec through `read_to_end` on the pinned toolchain tripled
+    // the 65C816 run in CI.
+    let size = bytes
+        .last_chunk::<4>()
+        .map(|t| u32::from_le_bytes(*t) as usize)
+        .expect("gzip trailer");
+    let mut json = vec![0; size];
+    std::io::Read::read_exact(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut json)
         .expect("inflate case file");
     json
 }
