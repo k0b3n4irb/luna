@@ -8,7 +8,7 @@
 //! ```
 //!
 //! or set `LUNA_TOM_HARTE_SPC700_DIR` to point elsewhere (it must point at
-//! the directory containing the `.json` files — typically `v1/`).
+//! the directory containing the `.json.gz` files — typically `v1/`).
 //!
 //! Marked `#[ignore]` because it depends on a sizeable external dataset.
 //! Invoke explicitly with:
@@ -136,6 +136,26 @@ fn dataset_path() -> Option<PathBuf> {
     p.push("tom-harte-spc700");
     p.push("v1");
     p.is_dir().then_some(p)
+}
+
+/// `ea.n` for a case file `ea.n.json` or `ea.n.json.gz`; `None` for
+/// anything else.
+fn case_file_stem(path: &std::path::Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let name = name.strip_suffix(".gz").unwrap_or(name);
+    name.strip_suffix(".json").map(str::to_string)
+}
+
+/// A case file's JSON, inflated if it is stored compressed.
+fn read_cases(path: &std::path::Path) -> Vec<u8> {
+    let bytes = fs::read(path).expect("read case file");
+    if path.extension().is_none_or(|e| e != "gz") {
+        return bytes;
+    }
+    let mut json = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut json)
+        .expect("inflate case file");
+    json
 }
 
 /// Parse an opcode from a filename like `ea.json` or `9e n.json`.
@@ -371,18 +391,14 @@ fn tom_harte() {
     let entries: Vec<_> = fs::read_dir(&dir)
         .expect("read tom-harte-spc700 dir")
         .filter_map(Result::ok)
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+        .filter(|e| case_file_stem(&e.path()).is_some())
         .collect();
     let total_files = entries.len();
     eprintln!("Found {total_files} JSON files");
 
     for (idx, entry) in entries.iter().enumerate() {
         let path = entry.path();
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("?")
-            .to_string();
+        let stem = case_file_stem(&path).unwrap_or_else(|| "?".to_string());
 
         if idx % 32 == 0 {
             eprintln!("  [{idx:>3}/{total_files}] {stem}");
@@ -393,7 +409,7 @@ fn tom_harte() {
             continue;
         };
 
-        let bytes = fs::read(&path).expect("read json");
+        let bytes = read_cases(&path);
         let cases: Vec<TestCase> = serde_json::from_slice(&bytes).expect("parse Tom Harte json");
 
         for (core, table) in CORES.into_iter().zip(&mut stats) {

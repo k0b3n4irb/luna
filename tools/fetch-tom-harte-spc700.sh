@@ -42,5 +42,11 @@ if [ ! -d "$DEST/v1" ]; then
     exit 1
 fi
 
-echo "Done. $(ls "$DEST/v1" | wc -l) JSON files installed."
+# Raw JSON is several times larger on disk, and the clone's objects are
+# not needed: a new pin deletes the directory and fetches again.
+rm -rf "$DEST/.git"
+echo "Compressing the cases…"
+gzip -9 "$DEST"/v1/*.json
+
+echo "Done. $(ls "$DEST/v1" | wc -l) case files installed ($(du -sh "$DEST" | cut -f1))."
 echo "Run: cargo test -p luna-cpu-spc700 --test tom_harte -- --ignored --nocapture"

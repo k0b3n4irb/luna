@@ -26,6 +26,7 @@ atomic-oracle = []
 [dev-dependencies]
 luna-cpu-spc700 = { path = ".", features = ["atomic-oracle"] }
 serde_json = { workspace = true, features = ["std"] }
+flate2     = { workspace = true }
 
 [lints]
 workspace = true

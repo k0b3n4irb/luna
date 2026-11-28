@@ -19,6 +19,7 @@ serde    = { workspace = true, features = ["std", "derive"] }
 luna-bus   = { workspace = true, features = ["test-utils"] }
 # Tom Harte JSON tests integration (see tests/tom_harte.rs).
 serde_json = { workspace = true, features = ["std"] }
+flate2     = { workspace = true }
 
 [lints]
 workspace = true
