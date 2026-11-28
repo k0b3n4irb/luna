@@ -2612,14 +2612,19 @@ fn updated_manifest(
 ) -> Result<String, String> {
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
     for h in checkpoints {
-        if let Some(got) = &h.got
-            && let Some(item) = doc
-                .get_mut("checkpoint")
-                .and_then(toml_edit::Item::as_array_of_tables_mut)
-                .and_then(|a| a.get_mut(h.cp))
-                .and_then(|t| t.get_mut("fbhash"))
+        let Some(got) = &h.got else { continue };
+        // `[[checkpoint]]` blocks or an inline `checkpoint = [{ … }]` list.
+        match doc
+            .get_mut("checkpoint")
+            .and_then(|list| list.get_mut(h.cp))
+            .and_then(|t| t.get_mut("fbhash"))
         {
-            set_string(item, got);
+            Some(item) => set_string(item, got),
+            // Never report a hash as updated that the file does not receive.
+            None if h.failure.is_some() => {
+                return Err(format!("{}: `fbhash` is not in the file", h.label));
+            }
+            None => {}
         }
     }
     let Some(asserts) = doc.get_mut("asserts") else {
@@ -2773,6 +2778,29 @@ mod tests {
             out,
             text.replacen("\"0\"  # first", "\"7429bf441a1c7d6c\"  # first", 1)
         );
+    }
+
+    #[test]
+    fn update_rewrites_the_hashes_of_an_inline_checkpoint_list() {
+        let text = concat!(
+            "rom = \"a.sfc\"\nframes = 20\n",
+            "checkpoint = [\n",
+            "  { at_frame = 10, fbhash = \"0\" },  # first\n",
+            "  { at_frame = 20, fbhash = \"1\" },\n",
+            "]\n",
+        );
+        let hash = |cp, got: &str| super::CheckpointHash {
+            cp,
+            label: format!("checkpoint {cp}"),
+            want: "0".into(),
+            due: 0,
+            got: Some(got.to_string()),
+            failure: Some("mismatch".into()),
+        };
+        let out = super::updated_manifest(text, None, &[hash(1, "beef")], &[]).unwrap();
+        assert_eq!(out, text.replace("\"1\"", "\"beef\""));
+        // A mismatch with no place to write it is an error, not an "UPDATED".
+        assert!(super::updated_manifest(text, None, &[hash(2, "beef")], &[]).is_err());
     }
 
     #[test]
