@@ -17,11 +17,7 @@ use std::process::Command;
 
 /// Path to the `luna` binary under test (same profile as the test run).
 fn luna_bin() -> PathBuf {
-    let mut p = std::env::current_exe().expect("test exe path");
-    p.pop(); // deps/
-    p.pop(); // <profile>/
-    p.push("luna");
-    p
+    PathBuf::from(env!("CARGO_BIN_EXE_luna"))
 }
 
 /// A `LoROM` that counts in WRAM forever, so both traces have something to

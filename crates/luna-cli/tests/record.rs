@@ -8,11 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn luna_bin() -> PathBuf {
-    let mut p = std::env::current_exe().expect("test exe path");
-    p.pop(); // deps/
-    p.pop(); // <profile>/
-    p.push("luna");
-    p
+    PathBuf::from(env!("CARGO_BIN_EXE_luna"))
 }
 
 /// A `LoROM` whose backdrop takes a new colour at every pass of its loop

@@ -6,11 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn luna_bin() -> PathBuf {
-    let mut p = std::env::current_exe().expect("test exe path");
-    p.pop();
-    p.pop();
-    p.push("luna");
-    p
+    PathBuf::from(env!("CARGO_BIN_EXE_luna"))
 }
 
 /// One CPU write to `$2122`, then a 4-byte DMA (channel 0) from `$7E:2000`

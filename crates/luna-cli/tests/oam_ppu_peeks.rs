@@ -7,11 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn luna_bin() -> PathBuf {
-    let mut p = std::env::current_exe().expect("test exe path");
-    p.pop(); // deps/
-    p.pop(); // <profile>/
-    p.push("luna");
-    p
+    PathBuf::from(env!("CARGO_BIN_EXE_luna"))
 }
 
 /// A `LoROM` that writes `$AB` into the WRAM mirror of sprite 0 (`$0200`)

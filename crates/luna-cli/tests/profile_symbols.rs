@@ -4,11 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn luna_bin() -> PathBuf {
-    let mut p = std::env::current_exe().expect("test exe path");
-    p.pop();
-    p.pop();
-    p.push("luna");
-    p
+    PathBuf::from(env!("CARGO_BIN_EXE_luna"))
 }
 
 /// The idle ROM (`SEI ; LDA #$80 ; STA $4200 ; loop: WAI ; BRA loop ;
