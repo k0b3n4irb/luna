@@ -45,12 +45,8 @@ fi
 # Raw JSON is several times larger on disk, and the clone's objects are
 # not needed: a new pin deletes the directory and fetches again.
 rm -rf "$DEST/.git"
-# Not in CI: disk is not short there, and inflating made the 65C816 suite
-# some 8 minutes slower on the runners. The harness reads both forms.
-if [ -z "${CI:-}" ]; then
-    echo "Compressing the cases…"
-    gzip -9 "$DEST"/v1/*.json
-fi
+echo "Compressing the cases…"
+gzip -9 "$DEST"/v1/*.json
 
 echo "Done. $(ls "$DEST/v1" | wc -l) case files installed ($(du -sh "$DEST" | cut -f1))."
 echo "Run: cargo test -p luna-cpu-65c816 --test tom_harte -- --ignored --nocapture"

@@ -153,8 +153,6 @@ fn read_cases(path: &std::path::Path) -> Vec<u8> {
         return bytes;
     }
     // The gzip trailer ends with the inflated size: allocate once and fill.
-    // Growing a Vec through `read_to_end` on the pinned toolchain tripled
-    // the 65C816 run in CI.
     let size = bytes
         .last_chunk::<4>()
         .map(|t| u32::from_le_bytes(*t) as usize)
