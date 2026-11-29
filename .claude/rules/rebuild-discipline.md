@@ -27,14 +27,16 @@ fmt and clippy are the exact CI commands. Never verify through a pipe
 
 ## Two helpers, neither is a gate
 
-- The `PostToolUse` hook of `.claude/settings.json` rebuilds (debug +
-  release) and runs clippy after a `*.rs` edit, under the
-  `heavy-jobs.lock` flock, with `-j2`: a lock place bounds how many heavy
-  jobs run, not their memory, and an incremental build without `-j` peaked
-  at 4 108 MiB (111 s) against 1 919 MiB (56 s) with it (2026-11-10). It is asynchronous (it only re-wakes on
-  failure) and sees only Edit/Write/MultiEdit: an edit through the shell
-  (sed, python, git checkout) bypasses it, and it never blocks a commit.
-  After a shell edit, `cargo build -p luna-gui` explicitly.
+- The `PostToolUse` hook of `.claude/settings.json` runs `cargo check
+  --all-targets` on the touched package after a `*.rs` edit (the workspace
+  for a file outside `crates/`), under the `heavy-jobs.lock` flock, with
+  `-j2`: a lock place bounds how many heavy jobs run, not their memory. It
+  builds no binary, does not check the packages that depend on the touched
+  one and runs no clippy: the pre-commit sequence does all of that. It is
+  asynchronous (it only re-wakes on failure) and sees only
+  Edit/Write/MultiEdit: an edit through the shell (sed, python, git
+  checkout) bypasses it, and it never blocks a commit. Before running a
+  binary after any edit, build it explicitly.
 - **The blocking gate** (2026-11-04, after a clippy lint kept CI red 16 h):
   `tools/pre-commit-gate.sh` runs fmt and the CI-form clippy (about 15 s
   warm) and refuses the commit. Install once:
