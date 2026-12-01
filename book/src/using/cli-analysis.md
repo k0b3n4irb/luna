@@ -1474,6 +1474,7 @@ proves it on any ROM).
 | R10 | CPU write to `$2100` (INIDISP) while the picture is drawn (`HBlank` included) with bit 7 on the data bus just before the write and bit 7 clear in the value: the PPU latches the register early, from the previous bus byte, and on a three-chip console corrupts sprite tile data. Mitigation: a write whose preceding bus byte has bit 7 clear (`sta $0f2100`, not `sta $802100`), or a value with bit 7 set. | the author's hardware tests (`inidisp-d7-glitch-test`, `inidisp-hammer-*`), not a reference emulator |
 | R11 | CPU write to `$2133` (SETINI) while the picture is drawn, where bit 1 or bit 6 of the value differs from the previous bus byte: the PPU may latch the register early and show the old bits (red or blue dots in Mode 7 EXTBG). | the author's hardware test (`setini-early-read-mode7ex`); the exemption of `VBlank` and forced blank is a **hypothesis** carried over from INIDISP, not a measurement |
 | R12 | Brightness 0 (`$2100` bits 0-3 clear) with the display on (force blank clear), over a picture that is not black, **held for every picture line of one frame**. A console does not draw brightness 0 as black but as a faint picture; luna, like ares and Mesen2, draws black. An **advisory** of a fidelity difference, not a hazard: nothing is lost on a console, the picture is simply not the one luna shows. Reported at the last CPU write to `$2100`, once per whole frame. | the author's hardware test (`inidisp_brightness_0`, "a simple test to demonstrate brightness 0 is not black on a SNES console"), which gives neither the level nor the console model: none is claimed |
+| R13 | General-purpose DMA (a write to `$420B`) that begins while the picture is drawn (not `VBlank`, not forced blank) while at least one HDMA channel is enabled (`$420C` non-zero). On version 1 of the 5A22 the chip can crash if a general DMA finishes right before an HDMA transfer. An **advisory**: the condition is necessary, not sufficient; luna models neither the chip revision nor the "right before" window (the source gives none). Reported at the instruction that wrote `$420B`, with the A-bus address of the first channel of the burst as address. | snesdev wiki, errata of the S-CPU (5A22), DMA; not a reference emulator |
 
 `VBlank` starts on line 225 (240 with overscan, `$2133` bit 2): a write on
 line 224 is a fault, on line 225 it is not. A DMA is judged byte by byte, at
@@ -1524,6 +1525,18 @@ ROMs, each a frame (or more) at brightness 0 over a lit picture, which is the di
 you about; one more sits at 223 lines and is not flagged (that is the price of a threshold). Exit code `1` follows
 the other rules: an R12 alone makes `luna strict` exit 1.
 
+**R13 is an advisory too, and says less than it seems.** It answers one question: "does this ROM run a general DMA
+during the picture while HDMA is on?", which is the situation in which the documented 5A22 revision-1 crash can
+happen. It does not say the DMA ends right before an HDMA transfer, nor that the console is a model 1; it never
+changes what luna does. The fix on the program's side is to start such a DMA in `VBlank` or in forced blank, or to
+switch the HDMA channels off (`$420C = 0`) around it. Example, a ROM that enables HDMA channel 7 then copies a byte
+by DMA on every pass of its loop, screen on:
+
+```
+$ luna strict hdma_then_dma.sfc
+R13 pc=$00:8032 $8000 dma0 x405027 (first: frame 0 line 0 h 686)  general DMA during the picture with HDMA active: a model-1 5A22 can crash if it ends right before an HDMA transfer (advisory, revision not modelled)
+```
+
 ```
 $ luna strict inidisp_brightness_0.sfc            # white backdrop and checkerboard, INIDISP = 0
 R12 pc=$80:8691 $2100 cpu x23 (first: frame 7 line 224 h 0)  brightness 0 with the display on over a lit picture, ... (advisory)
@@ -1537,7 +1550,7 @@ faults are kept; `overflow` counts the others. `luna run --strict-hw` prints the
 after the final state (exit 1 on a fault), and the MCP tools `enable_hw_strict` /
 `take_hw_faults` give it to a client (a `load_rom` turns the journal off).
 
-**VRAM provenance: sprite tiles nobody filled.** Besides R1-R6 and R8-R12, `luna strict` and
+**VRAM provenance: sprite tiles nobody filled.** Besides R1-R6 and R8-R13, `luna strict` and
 `luna run --strict-hw` tag every VRAM byte written through `$2118` / `$2119` with its
 writer (the instruction, or the DMA channel and its source, the frame, `OBSEL` at that
 moment; a write the active display drops tags nothing). Once per frame the journal then

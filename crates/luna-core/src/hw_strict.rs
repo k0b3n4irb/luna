@@ -79,6 +79,15 @@ pub enum HwRule {
     /// (a fade passing through, a few lines at the top of a frame) is
     /// deliberately not flagged: measured, it is what clean commercial ROMs do.
     BrightnessZero,
+    /// R13 — a general-purpose DMA (started by a write to `$420B`) that
+    /// begins while the picture is drawn (not `VBlank`, not forced blank)
+    /// while at least one HDMA channel is enabled (`$420C` non-zero). Source:
+    /// the snesdev wiki, errata of the S-CPU (5A22), DMA: on version 1 of the
+    /// chip, a general DMA that finishes right before an HDMA transfer can
+    /// crash it. The condition coded here is NECESSARY, not sufficient: luna
+    /// models neither the chip revision nor the exact "right before" window
+    /// (the source does not give one). An ADVISORY.
+    MdmaWithHdma,
 }
 
 impl HwRule {
@@ -97,6 +106,7 @@ impl HwRule {
             Self::InidispEarlyLatch => "R10",
             Self::SetiniEarlyLatch => "R11",
             Self::BrightnessZero => "R12",
+            Self::MdmaWithHdma => "R13",
         }
     }
 
@@ -126,6 +136,9 @@ impl HwRule {
             }
             Self::BrightnessZero => {
                 "brightness 0 with the display on over a lit picture, a whole frame: a console shows it faintly, luna draws black (advisory)"
+            }
+            Self::MdmaWithHdma => {
+                "general DMA during the picture with HDMA active: a model-1 5A22 can crash if it ends right before an HDMA transfer (advisory, revision not modelled)"
             }
         }
     }
@@ -294,6 +307,23 @@ pub const fn early_latch_rule(
     }
 }
 
+/// Does a general DMA armed at this beam position, with `hdmaen` (`$420C`)
+/// as it stands, meet R13? The picture is drawn as for R1/R2: not forced
+/// blank and before the first `VBlank` line. Pure, so the edges are testable.
+#[must_use]
+pub const fn mdma_hdma_rule(
+    line: u16,
+    vblank_start: u16,
+    force_blank: bool,
+    hdmaen: u8,
+) -> Option<HwRule> {
+    if hdmaen != 0 && !force_blank && line < vblank_start {
+        Some(HwRule::MdmaWithHdma)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,6 +435,21 @@ mod tests {
         assert_eq!(r11(0x00, 0x40, 100, true), None, "force blank");
         // Other registers are not concerned.
         assert_eq!(early_latch_rule(0x01, 0x80, 0x00, 100, NTSC, false), None);
+    }
+
+    #[test]
+    fn r13_needs_the_picture_and_an_enabled_hdma_channel() {
+        let r = |line, fb, en| mdma_hdma_rule(line, NTSC, fb, en);
+        assert_eq!(r(100, false, 0x01), Some(HwRule::MdmaWithHdma));
+        assert_eq!(r(0, false, 0x80), Some(HwRule::MdmaWithHdma));
+        assert_eq!(r(224, false, 0x01), Some(HwRule::MdmaWithHdma));
+        assert_eq!(r(225, false, 0x01), None, "VBlank");
+        assert_eq!(r(100, true, 0x01), None, "forced blank");
+        assert_eq!(r(100, false, 0x00), None, "no HDMA channel");
+        assert_eq!(
+            mdma_hdma_rule(230, OVERSCAN, false, 0x01),
+            Some(HwRule::MdmaWithHdma)
+        );
     }
 
     #[test]

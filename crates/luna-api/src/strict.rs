@@ -11,7 +11,7 @@ use crate::{ApiError, Emulator};
 /// One distinct fault: a rule broken by one instruction at one address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StrictFault {
-    /// Rule code, `R1`..`R12`.
+    /// Rule code, `R1`..`R13`.
     pub rule: &'static str,
     /// One-line statement of the rule.
     pub what: &'static str,
@@ -65,6 +65,7 @@ pub fn strict_rules() -> Vec<(&'static str, &'static str)> {
         HwRule::InidispEarlyLatch,
         HwRule::SetiniEarlyLatch,
         HwRule::BrightnessZero,
+        HwRule::MdmaWithHdma,
     ]
     .into_iter()
     .map(|r| (r.code(), r.summary()))
@@ -139,7 +140,7 @@ mod tests {
         assert_eq!(
             codes,
             [
-                "R1", "R2", "R3", "R4", "R5", "R6", "R8", "R9", "R10", "R11", "R12"
+                "R1", "R2", "R3", "R4", "R5", "R6", "R8", "R9", "R10", "R11", "R12", "R13"
             ]
         );
     }

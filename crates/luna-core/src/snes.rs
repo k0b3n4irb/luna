@@ -3709,9 +3709,42 @@ impl SnesBus<'_> {
         self.mclk.current = prev;
     }
 
+    /// Strict mode: R13, a general DMA (`value` = the `$420B` mask) that
+    /// begins in the picture while an HDMA channel is enabled. Reported at
+    /// the A-bus address of its first channel. Read-only.
+    fn strict_mdma_with_hdma(&mut self, value: u8) {
+        if self.hw_faults.is_none() {
+            return;
+        }
+        let (line, hclock) = (self.ppu_line, self.hclock());
+        if crate::hw_strict::mdma_hdma_rule(
+            line,
+            self.vblank_start_line(),
+            self.ppu.inidisp & 0x80 != 0,
+            self.dma.hdmaen,
+        )
+        .is_some()
+            && value != 0
+        {
+            let ch = value.trailing_zeros() as u8;
+            let c = &self.dma.channels[usize::from(ch)];
+            let a = (u32::from(c.a_bank) << 16) | u32::from(c.a_addr);
+            if let Some(log) = self.hw_faults.as_mut() {
+                log.note(
+                    crate::hw_strict::HwRule::MdmaWithHdma,
+                    self.cpu_pc_full,
+                    a,
+                    MemOrigin::Dma(ch),
+                    (self.frame_count, line, hclock),
+                );
+            }
+        }
+    }
+
     fn dma_edge_inner(&mut self) {
         let value = self.dma.pending_mdma;
         self.dma.pending_mdma = 0;
+        self.strict_mdma_with_hdma(value);
         // ares charges the burst against the DMA clock divider at the edge
         // and the cost of the access whose edge runs it — see `mdma_cost`.
         let mclk_at_edge = *self.mclk_total;

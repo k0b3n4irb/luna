@@ -312,6 +312,72 @@ fn r6_wram_to_the_wmdata_port_is_flagged_rom_to_it_is_not() {
     assert!(run_journal(rom_dma(0x80, 0x00, 0x18, 0x7E_0000), 2).is_empty());
 }
 
+/// `LDA #inidisp ; STA $2100 ; LDA #hdmaen ; STA $420C`, then a one-byte DMA
+/// from `$00:8000` to `$2126` (a harmless port) looped. Channel 7 carries
+/// the HDMA, so only the rule under test is asserted on.
+fn rom_mdma_hdma(inidisp: u8, hdmaen: u8) -> Cartridge {
+    let code = [
+        0xA9, inidisp, 0x8D, 0x00, 0x21, // INIDISP
+        0xA9, hdmaen, 0x8D, 0x0C, 0x42, // HDMAEN
+        0xA9, 0x00, 0x8D, 0x00, 0x43, // DMAP0
+        0xA9, 0x26, 0x8D, 0x01, 0x43, // BBAD0
+        0xA9, 0x00, 0x8D, 0x02, 0x43, // A1T0L
+        0xA9, 0x80, 0x8D, 0x03, 0x43, // A1T0H
+        0xA9, 0x00, 0x8D, 0x04, 0x43, // A1B0
+        0xA9, 0x01, 0x8D, 0x05, 0x43, 0xA9, 0x00, 0x8D, 0x06, 0x43, // DAS0 = 1
+        0xA9, 0x01, 0x8D, 0x0B, 0x42, // STA $420B
+    ];
+    rom_looping(&code, 10)
+}
+
+fn r13(faults: &[HwFault]) -> Vec<&HwFault> {
+    faults
+        .iter()
+        .filter(|f| f.rule == HwRule::MdmaWithHdma)
+        .collect()
+}
+
+#[test]
+fn r13_a_general_dma_in_the_picture_with_hdma_enabled_is_flagged() {
+    let faults = run_journal(rom_mdma_hdma(0x0F, 0x80), 2);
+    let hits = r13(&faults);
+    assert!(!hits.is_empty());
+    // The journal is drained after every instruction, so each hit is one
+    // occurrence: all from the one `STA $420B`, at the channel's A-bus start.
+    assert!(hits.iter().all(|f| f.addr == 0x00_8000
+        && f.pc == hits[0].pc
+        && f.origin == MemOrigin::Dma(0)
+        && f.line < 225));
+}
+
+#[test]
+fn r13_is_silent_in_forced_blank_without_hdma_and_for_hdma_alone() {
+    // Forced blank, HDMA on.
+    assert!(r13(&run_journal(rom_mdma_hdma(0x8F, 0x80), 2)).is_empty());
+    // Picture drawn, $420C = 0.
+    assert!(r13(&run_journal(rom_mdma_hdma(0x0F, 0x00), 2)).is_empty());
+    // HDMA only: no $420B write at all.
+    let code = [0xA9, 0x0F, 0x8D, 0x00, 0x21, 0xA9, 0x80, 0x8D, 0x0C, 0x42];
+    assert!(r13(&run_journal(rom_looping(&code, 5), 2)).is_empty());
+}
+
+#[test]
+fn r13_is_silent_in_vblank() {
+    // Wait for VBlank by polling $4212 bit 7, then arm the DMA there.
+    let code = [
+        0xA9, 0x0F, 0x8D, 0x00, 0x21, // INIDISP
+        0xA9, 0x80, 0x8D, 0x0C, 0x42, // HDMAEN
+        0xA9, 0x00, 0x8D, 0x00, 0x43, 0xA9, 0x26, 0x8D, 0x01, 0x43, 0xA9, 0x00, 0x8D, 0x02, 0x43,
+        0xA9, 0x80, 0x8D, 0x03, 0x43, 0xA9, 0x00, 0x8D, 0x04, 0x43, 0xA9, 0x01, 0x8D, 0x05, 0x43,
+        0xA9, 0x00, 0x8D, 0x06, 0x43, // channel 0 set up
+        0xAD, 0x12, 0x42, 0x10, 0xFB, // wait: LDA $4212 ; BPL wait
+        0xA9, 0x01, 0x8D, 0x0B, 0x42, // STA $420B in VBlank
+        0xAD, 0x12, 0x42, 0x30, 0xFB, // wait for the picture: BMI
+    ];
+    let faults = run_journal(rom_looping(&code, 10), 3);
+    assert!(r13(&faults).is_empty(), "{:?}", r13(&faults));
+}
+
 /// `LDA #nmitimen ; STA $4200 ; loop: LDA $40<port>`.
 fn rom_joy_read(nmitimen: u8, port: u8) -> (Cartridge, u32) {
     let code = [0xA9, nmitimen, 0x8D, 0x00, 0x42, 0xAD, port, 0x40];
