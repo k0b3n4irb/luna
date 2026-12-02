@@ -436,6 +436,7 @@ fn run(
             // With no audio stream (`audio == None`) the APU output is
             // drained and discarded so the queue stays flat; pacing then
             // falls entirely to the video-as-clock frame limiter below.
+            let mut ring_low = false;
             let (pushed, full) = if let Some((producer, primed)) = audio.as_mut() {
                 let free = producer.vacant_len();
                 let samples = em.drain_audio(free).unwrap_or_default();
@@ -445,6 +446,7 @@ fn run(
                     let _ = producer.try_push(s);
                 }
                 let full = em.audio_queue_len().unwrap_or(0) > 0;
+                ring_low = crate::audio::ring_is_low(producer.occupied_len());
                 // Open the cpal callback's silence gate the moment we have
                 // pushed any sample at all. Without this, the callback
                 // returns zeros forever, the SPSC ring stays full of the
@@ -515,10 +517,10 @@ fn run(
                     framebuffer_in.write(rgba);
                 }
             }
-            (done, pushed, full, frame_produced, frame_hz)
+            (done, pushed, full, frame_produced, frame_hz, ring_low)
         };
 
-        let (_done, pushed, ring_full, frame_produced, frame_hz) = outcome;
+        let (_done, pushed, ring_full, frame_produced, frame_hz, ring_low) = outcome;
         batches_since_report += 1;
         samples_since_report += pushed;
         if ring_full {
@@ -552,7 +554,15 @@ fn run(
         if frame_produced {
             let period = Duration::from_secs_f64(1.0 / frame_hz);
             let now = Instant::now();
-            if now < next_frame_at {
+            if ring_low {
+                // The sound ring is nearly dry: the emulator fell behind the
+                // device clock (descheduled, or the machine is saturated).
+                // The samples it did not make are lost for good, so do not
+                // sleep to the deadline: run on, bounded by the ring (a
+                // full one parks us), until the ring is back above its low
+                // mark. Video runs briefly fast; a dropout is worse.
+                next_frame_at = now + period;
+            } else if now < next_frame_at {
                 thread::sleep(next_frame_at - now);
                 next_frame_at += period;
             } else {

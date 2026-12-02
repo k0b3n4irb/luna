@@ -45,10 +45,10 @@ use ringbuf::traits::{Consumer, Observer, Split};
 /// this rate when the device supports it.
 pub(crate) const TARGET_SAMPLE_RATE: u32 = luna_api::SAMPLE_RATE_HZ;
 
-/// Maximum number of stereo samples the SPSC ring can hold (~125 ms
+/// Maximum number of stereo samples the SPSC ring can hold (~255 ms
 /// at 32 kHz — comfortable safety margin against UI hitches without
 /// adding too much latency).
-const RING_CAPACITY: usize = 4_096;
+pub(crate) const RING_CAPACITY: usize = 8_192;
 
 /// Host audio output. Owns the cpal stream + a flag that flips on
 /// first sample push; the consumer end of the SPSC ring lives inside
@@ -148,14 +148,7 @@ impl AudioBackend {
         };
 
         let device_rate = config.sample_rate.0;
-        let mut resampler = Resampler::new(TARGET_SAMPLE_RATE, device_rate);
-        // Sit a 5 Hz first-order high-pass between the SPSC ring and
-        // the resampler. The SNES DSP accumulates slow DC drift through
-        // echo feedback and per-voice mix rounding; left unchecked it
-        // adds a barely-audible low rumble and consumes headroom that
-        // could clip a transient. Corner well below any musical
-        // content; -3 dB only at 5 Hz, slope 6 dB/oct.
-        let mut dc_blocker = DcBlocker::new(5.0, TARGET_SAMPLE_RATE);
+        let mut stage = OutputStage::new(device_rate);
 
         let stream_result = match chosen_format {
             SampleFormat::F32 => {
@@ -168,8 +161,7 @@ impl AudioBackend {
                         fill_buffer_f32(
                             data,
                             &mut consumer,
-                            &mut resampler,
-                            &mut dc_blocker,
+                            &mut stage,
                             &primed_inner,
                             f32::from_bits(vol.load(Ordering::Relaxed)),
                         );
@@ -192,8 +184,7 @@ impl AudioBackend {
                         fill_buffer_i16(
                             data,
                             &mut consumer,
-                            &mut resampler,
-                            &mut dc_blocker,
+                            &mut stage,
                             &primed_inner,
                             f32::from_bits(vol.load(Ordering::Relaxed)),
                         );
@@ -213,8 +204,7 @@ impl AudioBackend {
                         fill_buffer_u8(
                             data,
                             &mut consumer,
-                            &mut resampler,
-                            &mut dc_blocker,
+                            &mut stage,
                             &primed_inner,
                             f32::from_bits(vol.load(Ordering::Relaxed)),
                         );
@@ -255,28 +245,111 @@ impl AudioBackend {
     }
 }
 
+/// Output-stage fade length, in device frames (~5 ms at 48 kHz): long
+/// enough that a dropout enters and leaves silence without a step, short
+/// enough not to be heard as a swell.
+const FADE_FRAMES: f32 = 240.0;
+
+/// After the input ring ran dry, the stage stays silent until the ring
+/// holds this many samples again (~64 ms of input). Resuming on the first
+/// sample that arrives makes a late producer flicker around "empty",
+/// each flicker being a click; waiting turns it into one short, clean gap.
+const REFILL_LEVEL: usize = RING_CAPACITY / 4;
+
+/// Below this many queued samples (~32 ms of input) the emulator is
+/// running behind the device clock and must catch up instead of sleeping.
+pub(crate) const RING_LOW: usize = RING_CAPACITY / 8;
+
+/// Whether a ring holding `occupied` samples is low enough that the
+/// frame limiter must stop sleeping (see [`RING_LOW`]).
+pub(crate) const fn ring_is_low(occupied: usize) -> bool {
+    occupied < RING_LOW
+}
+
+/// What sits between the input ring and the device buffer: the DC
+/// blocker, the [`Resampler`] and the underrun policy. Kept free of
+/// `cpal` so a starved callback can be driven in a test.
+pub(crate) struct OutputStage {
+    resampler: Resampler,
+    dc_blocker: DcBlocker,
+    /// The ring ran dry and has not refilled to [`REFILL_LEVEL`] yet.
+    refilling: bool,
+    /// Gain applied to the output, ramped to 0 while refilling and back
+    /// to 1 once playing.
+    fade: f32,
+    /// Last frame produced, held (and faded out) while refilling.
+    last: (f32, f32),
+}
+
+impl OutputStage {
+    pub(crate) fn new(device_rate: u32) -> Self {
+        Self {
+            resampler: Resampler::new(TARGET_SAMPLE_RATE, device_rate),
+            // Sit a 5 Hz first-order high-pass between the SPSC ring and
+            // the resampler. The SNES DSP accumulates slow DC drift through
+            // echo feedback and per-voice mix rounding; left unchecked it
+            // adds a barely-audible low rumble and consumes headroom that
+            // could clip a transient. Corner well below any musical
+            // content; -3 dB only at 5 Hz, slope 6 dB/oct.
+            dc_blocker: DcBlocker::new(5.0, TARGET_SAMPLE_RATE),
+            refilling: false,
+            fade: 1.0,
+            last: (0.0, 0.0),
+        }
+    }
+
+    /// Whether the stage is currently silent because its input ran dry.
+    #[cfg(test)]
+    pub(crate) const fn is_refilling(&self) -> bool {
+        self.refilling
+    }
+
+    /// Render `frames` device frames, handing each (left, right) to `sink`.
+    pub(crate) fn render(
+        &mut self,
+        consumer: &mut ringbuf::HeapCons<(i16, i16)>,
+        frames: usize,
+        mut sink: impl FnMut(f32, f32),
+    ) {
+        apply_drc(consumer, &mut self.resampler);
+        for _ in 0..frames {
+            if self.refilling && consumer.occupied_len() >= REFILL_LEVEL {
+                self.refilling = false;
+            }
+            if !self.refilling {
+                let mut starved = false;
+                let dc = &mut self.dc_blocker;
+                self.last = self.resampler.pull(|| {
+                    let next = pop_input(consumer).map(|s| dc.process(s));
+                    starved |= next.is_none();
+                    next
+                });
+                self.refilling = starved;
+            }
+            let target = if self.refilling { 0.0 } else { 1.0 };
+            self.fade += (target - self.fade).clamp(-1.0 / FADE_FRAMES, 1.0 / FADE_FRAMES);
+            sink(self.last.0 * self.fade, self.last.1 * self.fade);
+        }
+    }
+}
+
 fn fill_buffer_f32(
     data: &mut [f32],
     consumer: &mut ringbuf::HeapCons<(i16, i16)>,
-    resampler: &mut Resampler,
-    dc_blocker: &mut DcBlocker,
+    stage: &mut OutputStage,
     primed: &AtomicBool,
     gain: f32,
 ) {
     if !primed.load(Ordering::Relaxed) {
-        for s in data.iter_mut() {
-            *s = 0.0;
-        }
+        data.fill(0.0);
         return;
     }
-    apply_drc(consumer, resampler);
     let mut idx = 0;
-    while idx + 1 < data.len() {
-        let (l, r) = resampler.pull(|| pop_input(consumer).map(|s| dc_blocker.process(s)));
+    stage.render(consumer, data.len() / 2, |l, r| {
         data[idx] = l * gain;
         data[idx + 1] = r * gain;
         idx += 2;
-    }
+    });
 }
 
 /// Dynamic rate control, run once per device callback: measure the input
@@ -298,28 +371,23 @@ fn apply_drc(consumer: &ringbuf::HeapCons<(i16, i16)>, resampler: &mut Resampler
 fn fill_buffer_i16(
     data: &mut [i16],
     consumer: &mut ringbuf::HeapCons<(i16, i16)>,
-    resampler: &mut Resampler,
-    dc_blocker: &mut DcBlocker,
+    stage: &mut OutputStage,
     primed: &AtomicBool,
     gain: f32,
 ) {
     if !primed.load(Ordering::Relaxed) {
-        for s in data.iter_mut() {
-            *s = 0;
-        }
+        data.fill(0);
         return;
     }
-    apply_drc(consumer, resampler);
     let mut idx = 0;
-    while idx + 1 < data.len() {
-        let (l, r) = resampler.pull(|| pop_input(consumer).map(|s| dc_blocker.process(s)));
+    stage.render(consumer, data.len() / 2, |l, r| {
         // The resampler works in normalised f32 [-1, 1]; round back
         // to i16. Clamp because the cubic Hermite interp can
         // mathematically overshoot by an LSB on extreme transients.
         data[idx] = (l * gain * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
         data[idx + 1] = (r * gain * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
         idx += 2;
-    }
+    });
 }
 
 /// U8 device-format variant. cpal's u8 sample convention is offset-
@@ -329,25 +397,20 @@ fn fill_buffer_i16(
 fn fill_buffer_u8(
     data: &mut [u8],
     consumer: &mut ringbuf::HeapCons<(i16, i16)>,
-    resampler: &mut Resampler,
-    dc_blocker: &mut DcBlocker,
+    stage: &mut OutputStage,
     primed: &AtomicBool,
     gain: f32,
 ) {
     if !primed.load(Ordering::Relaxed) {
-        for s in data.iter_mut() {
-            *s = 0x80;
-        }
+        data.fill(0x80);
         return;
     }
-    apply_drc(consumer, resampler);
     let mut idx = 0;
-    while idx + 1 < data.len() {
-        let (l, r) = resampler.pull(|| pop_input(consumer).map(|s| dc_blocker.process(s)));
+    stage.render(consumer, data.len() / 2, |l, r| {
         data[idx] = (l * gain).mul_add(128.0, 128.0).round().clamp(0.0, 255.0) as u8;
         data[idx + 1] = (r * gain).mul_add(128.0, 128.0).round().clamp(0.0, 255.0) as u8;
         idx += 2;
-    }
+    });
 }
 
 /// Pull one stereo sample from the ring and normalise to f32 in
@@ -534,7 +597,111 @@ impl DcBlocker {
 
 #[cfg(test)]
 mod tests {
-    use super::{DcBlocker, Resampler};
+    use super::{DcBlocker, OutputStage, RING_CAPACITY, Resampler};
+    use ringbuf::HeapRb;
+    use ringbuf::traits::{Producer, Split};
+
+    /// A 440 Hz sine, sample `n` of the 32 040 Hz stream, as the core
+    /// would emit it.
+    fn sine(n: usize) -> (i16, i16) {
+        let v = (f64::from(n as u32) * 440.0 * std::f64::consts::TAU / 32_040.0).sin() * 16_000.0;
+        (v as i16, v as i16)
+    }
+
+    /// Drive the output stage with callbacks of 480 frames (10 ms at
+    /// 48 kHz); `feed(callback_index)` says how many input samples the
+    /// producer manages to push before each one. Returns the output
+    /// (left channel) and whether the stage ever went silent.
+    fn drive(callbacks: usize, mut feed: impl FnMut(usize) -> usize) -> (Vec<f32>, bool) {
+        let (mut prod, mut cons) = HeapRb::<(i16, i16)>::new(RING_CAPACITY).split();
+        let mut stage = OutputStage::new(48_000);
+        let mut next = 0usize;
+        let mut out = Vec::new();
+        let mut went_silent = false;
+        for cb in 0..callbacks {
+            for _ in 0..feed(cb) {
+                if prod.try_push(sine(next)).is_ok() {
+                    next += 1;
+                }
+            }
+            stage.render(&mut cons, 480, |l, _| out.push(l));
+            went_silent |= stage.is_refilling();
+        }
+        (out, went_silent)
+    }
+
+    fn max_step(v: &[f32]) -> f32 {
+        v.windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn the_limiter_catches_up_only_when_the_ring_is_nearly_dry() {
+        assert!(super::ring_is_low(0));
+        assert!(super::ring_is_low(super::RING_LOW - 1));
+        assert!(!super::ring_is_low(super::RING_LOW));
+        assert!(!super::ring_is_low(RING_CAPACITY / 2));
+    }
+
+    #[test]
+    fn a_producer_on_time_never_silences_the_stage() {
+        // 10 ms of output consumes 320.4 input samples: feed 321, after a
+        // 100 ms head start.
+        let (out, silent) = drive(300, |cb| if cb == 0 { 3_200 } else { 321 });
+        assert!(!silent, "an on-time producer must never starve the stage");
+        // A 440 Hz sine of 16 000/32 768 moves at most ~0.0282 per 48 kHz sample.
+        assert!(
+            max_step(&out[2_000..]) < 0.035,
+            "step {}",
+            max_step(&out[2_000..])
+        );
+    }
+
+    #[test]
+    fn a_producer_late_by_half_a_second_leaves_one_clean_gap_not_clicks() {
+        // On time, then nothing for 50 callbacks (500 ms: the emulator was
+        // descheduled), then on time again, flickering around empty on the way
+        // back (a trickle of 40 samples per callback before the full rate).
+        let (out, silent) = drive(300, |cb| match cb {
+            0 => 3_200,
+            1..=99 => 321,
+            100..=149 => 0,
+            150..=159 => 40,
+            _ => 330,
+        });
+        assert!(silent, "the dry ring must have been noticed");
+        // The ramp in and out of the gap is a step well below a click.
+        assert!(max_step(&out) < 0.035, "step {}", max_step(&out));
+        // The tail is playing again at full level.
+        let tail_peak = out[out.len() - 2_000..]
+            .iter()
+            .fold(0.0_f32, |m, v| m.max(v.abs()));
+        assert!(tail_peak > 0.4, "tail peak {tail_peak}");
+        // And the gap is silent, not a held buzz.
+        let quiet = out[(125 * 480)..(135 * 480)]
+            .iter()
+            .fold(0.0_f32, |m, v| m.max(v.abs()));
+        assert!(quiet < 1e-3, "gap peak {quiet}");
+    }
+
+    #[test]
+    fn a_trickle_does_not_flicker_the_stage_in_and_out() {
+        // 40 samples per callback is far below the 320 the device eats:
+        // the stage must stay silent until the ring has refilled, not
+        // alternate between a few samples and silence.
+        let (out, _) = drive(80, |cb| match cb {
+            0 => 3_200,
+            1..=9 => 321,
+            _ => 40,
+        });
+        // From the moment the first dry callback starves it, the output
+        // reaches silence and stays there until refill (never reached here).
+        // Dry from about callback 20; 40 samples a callback reach the
+        // 2 048 refill level only around callback 72.
+        let tail = &out[30 * 480..65 * 480];
+        assert!(tail.iter().all(|v| v.abs() < 1e-3), "output not silent");
+    }
 
     #[test]
     fn resampler_step_is_below_one_when_upsampling() {
