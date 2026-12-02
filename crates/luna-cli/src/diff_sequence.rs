@@ -43,13 +43,14 @@ struct Picture {
     frames: u64,
 }
 
-/// Collapse the hashes of consecutive frames, starting at frame `from`,
-/// into pictures.
-fn pictures(hashes: &[u64], from: u64) -> Vec<Picture> {
+/// Collapse `(frame, hash)` pairs, in frame order, into pictures. A frame
+/// number missing between two pairs of the same hash counts into the
+/// picture's duration.
+fn pictures(hashes: &[(u64, u64)]) -> Vec<Picture> {
     let mut out: Vec<Picture> = Vec::new();
-    for (frame, &hash) in (from..).zip(hashes) {
+    for &(frame, hash) in hashes {
         match out.last_mut() {
-            Some(last) if last.hash == hash => last.frames += 1,
+            Some(last) if last.hash == hash => last.frames = frame - last.first_frame + 1,
             _ => out.push(Picture {
                 hash,
                 first_frame: frame,
@@ -131,25 +132,39 @@ struct Report<'a> {
     status: &'static str,
 }
 
-/// Run `rom` to frame `to` and return its hash at every frame of
-/// `from..=to`.
+/// Run `rom` to frame `to` and return `(frame, hash)` for every frame of
+/// `from..=to` the machine could be observed at. One instruction (a long
+/// DMA) can run past a whole frame: that number is left out and said.
 fn hashes(
     rom: &std::path::Path,
     o: &DiffOptions<'_>,
     script: luna_api::InputScript,
     (from, to): (u64, u64),
-) -> Result<Vec<u64>, String> {
+) -> Result<Vec<(u64, u64)>, String> {
     let mut m = Machine::load(rom, o)?;
     m.script = script;
     drive(&mut m, o, &[], false, to, true)?;
-    (from..=to)
-        .map(|f| {
-            m.hashes
-                .get(&f)
-                .copied()
-                .ok_or_else(|| format!("{}: the machine stopped before frame {f}", rom.display()))
-        })
-        .collect()
+    let reached = m.hashes.keys().next_back().copied().unwrap_or(0);
+    if reached < to {
+        return Err(format!(
+            "{}: the machine stopped before frame {}",
+            rom.display(),
+            reached + 1
+        ));
+    }
+    let seen: Vec<(u64, u64)> = m.hashes.range(from..=to).map(|(&f, &h)| (f, h)).collect();
+    let skipped: Vec<String> = (from..=to)
+        .filter(|f| !m.hashes.contains_key(f))
+        .map(|f| f.to_string())
+        .collect();
+    if !skipped.is_empty() {
+        eprintln!(
+            "note: {}: frame(s) {} not observable (one instruction ran past them), left out",
+            rom.display(),
+            skipped.join(", ")
+        );
+    }
+    Ok(seen)
 }
 
 /// `luna diff --sequence` entry point.
@@ -185,7 +200,7 @@ pub(crate) fn run_sequence_diff(
             return ExitCode::from(1);
         }
     };
-    let (pa, pb) = (pictures(&ha, from), pictures(&hb, from));
+    let (pa, pb) = (pictures(&ha), pictures(&hb));
     let (len, ia, ib) = longest_common_run(&pa, &pb);
     let shorter = pa.len().min(pb.len());
     let pct = len as f64 * 100.0 / shorter.max(1) as f64;
@@ -272,13 +287,17 @@ pub(crate) fn run_sequence_diff(
 mod tests {
     use super::*;
 
+    fn consecutive(hashes: &[u64], from: u64) -> Vec<(u64, u64)> {
+        (from..).zip(hashes.iter().copied()).collect()
+    }
+
     fn seq(hashes: &[u64]) -> Vec<Picture> {
-        pictures(hashes, 1)
+        pictures(&consecutive(hashes, 1))
     }
 
     #[test]
     fn identical_frames_collapse_into_one_picture() {
-        let p = pictures(&[7, 7, 7, 9, 7, 7], 10);
+        let p = pictures(&consecutive(&[7, 7, 7, 9, 7, 7], 10));
         assert_eq!(
             p,
             [
@@ -299,7 +318,15 @@ mod tests {
                 },
             ]
         );
-        assert!(pictures(&[], 1).is_empty());
+        assert!(pictures(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_frame_that_could_not_be_observed_counts_into_its_picture() {
+        // Frame 1 was run past: 0 and 2 show the same picture.
+        let p = pictures(&[(0, 7), (2, 7), (3, 9)]);
+        assert_eq!((p[0].first_frame, p[0].frames), (0, 3));
+        assert_eq!(p.len(), 2);
     }
 
     #[test]

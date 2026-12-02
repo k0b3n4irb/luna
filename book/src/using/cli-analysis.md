@@ -192,7 +192,9 @@ frame of the range is hashed on both machines, each run of identical
 frames counts as one *picture*, and the longest run of pictures the two
 ROMs show **in the same order** is measured. `SAME-SEQUENCE` when that
 run reaches the threshold, `DIFF` otherwise; exit `0` / `1`, `2` for a
-usage error.
+usage error. A single instruction can run past a whole frame (a long
+DMA, a boot upload): that frame number cannot be observed, it is named in
+a note and left out of both the sequence and the verdict.
 
 | Option | Default | Purpose |
 |---|---|---|

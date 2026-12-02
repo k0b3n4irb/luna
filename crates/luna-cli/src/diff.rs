@@ -195,7 +195,12 @@ pub(crate) fn run_diff(
     let mut diff_count = 0usize;
     for &f in &frames {
         let (Some(&ha), Some(&hb_same)) = (a.hashes.get(&f), b.hashes.get(&f)) else {
-            eprintln!("frame {f}: DIFF (a machine halted before reaching it)");
+            let past = |m: &Machine| m.hashes.keys().next_back().is_some_and(|&last| last > f);
+            if past(&a) || past(&b) {
+                eprintln!("frame {f}: DIFF (not observable: one instruction ran past it)");
+            } else {
+                eprintln!("frame {f}: DIFF (a machine halted before reaching it)");
+            }
             verdicts.push(FrameVerdict {
                 frame: f,
                 status: "diff",
