@@ -1196,6 +1196,11 @@ What it cannot see, honestly:
   at the end of a BRR sample that is not looped, which looks like a forced
   stop. That is why a voice cut does not fail by default; the list of cuts and
   their positions is the tool for a voice that must not stop.
+- **A quiet voice cut is not listed.** A voice that falls from under
+  `--voice-level` (2 000) is ignored, however sharp the fall. To look for
+  voices cut just after their key-on, where the level is still low, lower it:
+  `luna audio-check out.wav --voices-dir v/ --voice-level 300`. Expect more
+  legitimate cuts in the list.
 - **A truncated file is silent.** A WAV that simply ends (a crash, a short
   run) shows no gap: an ending is not a hole.
 - **A click is not proof of a fault.** A sharp attack over a sound already
