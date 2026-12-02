@@ -1014,13 +1014,6 @@ pub(crate) fn run_state(
         eprintln!("error: enable_dsp1_trace: {e}");
         return ExitCode::from(1);
     }
-    if superfx_trace_path.is_some()
-        && superfx_trace_from == 0
-        && let Err(e) = em.enable_superfx_trace(superfx_trace_max)
-    {
-        eprintln!("error: enable_superfx_trace: {e}");
-        return ExitCode::from(1);
-    }
     if gsu_bus_trace_path.is_some()
         && let Err(e) = em.enable_gsu_bus_trace(gsu_bus_trace_max)
     {
@@ -1089,6 +1082,94 @@ pub(crate) fn run_state(
         Ok(s) => s,
         Err(code) => return ExitCode::from(code),
     };
+    let parsed_mem_bank: Option<u8> = match mem_trace_bank {
+        None => None,
+        Some(s) => match parse_hex_u8(s) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("error: --mem-trace-bank `{s}`: {e}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+    let parsed_mem_addr: Option<(u16, u16)> = match mem_trace_addr {
+        None => None,
+        Some(spec) => match parse_addr_range(spec) {
+            Ok(range) => Some(range),
+            Err(e) => {
+                eprintln!("error: --mem-trace-addr {e}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+    // `--trace-writes` (issue #226): an explicit offset list, writes only.
+    let parsed_writes: Option<Vec<u16>> = match trace_writes {
+        None => None,
+        Some(spec) => match crate::parsers::parse_offset_list(spec) {
+            Ok(list) => Some(list),
+            Err(e) => {
+                eprintln!("error: --trace-writes {e}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+    let mem_filter = luna_api::MemTraceFilter {
+        bank: parsed_mem_bank,
+        offsets: parsed_mem_addr,
+        writes_only: parsed_writes.is_some(),
+        only_offsets: parsed_writes,
+    };
+    // The traces with a `--*-trace-from` (0 by default) are armed before
+    // anything runs, and luna-api switches each on at its instruction:
+    // inside the input replay, a watching run or the rest of the run alike.
+    let mut arms = Vec::new();
+    if cpu_trace_path.is_some() {
+        arms.push((
+            cpu_trace_from,
+            luna_api::TraceArm::Cpu {
+                max_events: cpu_trace_max,
+            },
+        ));
+    }
+    if mem_trace_path.is_some() {
+        arms.push((
+            mem_trace_from,
+            luna_api::TraceArm::Mem {
+                max_events: mem_trace_max,
+                filter: mem_filter,
+            },
+        ));
+    }
+    if dma_trace_path.is_some() {
+        arms.push((
+            dma_trace_from,
+            luna_api::TraceArm::Dma {
+                max_events: dma_trace_max,
+            },
+        ));
+    }
+    if superfx_trace_path.is_some() {
+        arms.push((
+            superfx_trace_from,
+            luna_api::TraceArm::SuperFx {
+                max_events: superfx_trace_max,
+            },
+        ));
+    }
+    for (from, arm) in arms {
+        if let Err(e) = em.arm_trace_at(from, arm) {
+            eprintln!("error: arming a trace: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    // `--vram-writers` drains a DMA trace of its own: on from the start of
+    // the run, which it watches along the whole script.
+    if writers.is_some()
+        && let Err(e) = em.enable_vram_writers()
+    {
+        eprintln!("error: --vram-writers: {e}");
+        return ExitCode::from(1);
+    }
     let start_instructions = em.instructions_executed();
     let bound = until_frame.map_or(
         luna_api::ScriptBound::Steps(steps),
@@ -1140,166 +1221,18 @@ pub(crate) fn run_state(
         eprintln!("error: applying scripted input: {e}");
         return ExitCode::from(1);
     }
-    // Trace gating: bridge to the earliest of the two "trace-from"
-    // targets, enable whichever crossed; bridge to the later one if
-    // it's still ahead, enable that. Each trace caps itself at its
-    // own --*-trace-max events regardless of remaining steps.
     // Whatever the checkpoint pre-roll consumed comes OUT of `-n`, so
     // `-n` is the total run length with or without `--input`.
-    let mut remaining = steps.saturating_sub(
+    let remaining = steps.saturating_sub(
         em.instructions_executed()
             .saturating_sub(start_instructions),
     );
-    let mut bridge_target = u64::MAX;
-    if cpu_trace_path.is_some() {
-        bridge_target = bridge_target.min(cpu_trace_from);
-    }
-    if mem_trace_path.is_some() {
-        bridge_target = bridge_target.min(mem_trace_from);
-    }
-    let parsed_mem_bank: Option<u8> = match mem_trace_bank {
-        None => None,
-        Some(s) => match parse_hex_u8(s) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                eprintln!("error: --mem-trace-bank `{s}`: {e}");
-                return ExitCode::from(1);
-            }
-        },
-    };
-    let parsed_mem_addr: Option<(u16, u16)> = match mem_trace_addr {
-        None => None,
-        Some(spec) => match parse_addr_range(spec) {
-            Ok(range) => Some(range),
-            Err(e) => {
-                eprintln!("error: --mem-trace-addr {e}");
-                return ExitCode::from(1);
-            }
-        },
-    };
-    // `--trace-writes` (issue #226): an explicit offset list, writes only.
-    let parsed_writes: Option<Vec<u16>> = match trace_writes {
-        None => None,
-        Some(spec) => match crate::parsers::parse_offset_list(spec) {
-            Ok(list) => Some(list),
-            Err(e) => {
-                eprintln!("error: --trace-writes {e}");
-                return ExitCode::from(1);
-            }
-        },
-    };
-    let mem_filter = luna_api::MemTraceFilter {
-        bank: parsed_mem_bank,
-        offsets: parsed_mem_addr,
-        writes_only: parsed_writes.is_some(),
-        only_offsets: parsed_writes,
-    };
     let keep_audio = audio_out.is_some();
-    if bridge_target != u64::MAX
-        && let Err(e) = bridge_to(
-            &mut em,
-            bridge_target,
-            &mut remaining,
-            until_frame,
-            keep_audio,
-            &mut audio_accum,
-        )
-    {
-        eprintln!("step warning (pre-trace bridge 1): {e}");
-        step_failed = true;
-    }
-    // Enable whichever traces are at or past their target now.
-    if cpu_trace_path.is_some()
-        && em.instructions_executed() >= cpu_trace_from
-        && let Err(e) = em.enable_cpu_trace(cpu_trace_max)
-    {
-        eprintln!("error: enable_cpu_trace: {e}");
-        return ExitCode::from(1);
-    }
-    if mem_trace_path.is_some()
-        && em.instructions_executed() >= mem_trace_from
-        && let Err(e) = em.enable_mem_trace_filtered(mem_trace_max, mem_filter.clone())
-    {
-        eprintln!("error: enable_mem_trace: {e}");
-        return ExitCode::from(1);
-    }
-    // If the two targets differ, bridge to the second one and enable.
-    if cpu_trace_path.is_some() && mem_trace_path.is_some() && cpu_trace_from != mem_trace_from {
-        let second_target = cpu_trace_from.max(mem_trace_from);
-        if second_target > em.instructions_executed() {
-            if let Err(e) = bridge_to(
-                &mut em,
-                second_target,
-                &mut remaining,
-                until_frame,
-                keep_audio,
-                &mut audio_accum,
-            ) {
-                eprintln!("step warning (pre-trace bridge 2): {e}");
-                step_failed = true;
-            }
-            // Re-check enables (whichever wasn't enabled yet).
-            if cpu_trace_path.is_some() && em.instructions_executed() >= cpu_trace_from {
-                let _ = em.enable_cpu_trace(cpu_trace_max);
-            }
-            if mem_trace_path.is_some() && em.instructions_executed() >= mem_trace_from {
-                let _ = em.enable_mem_trace_filtered(mem_trace_max, mem_filter);
-            }
-        }
-    }
-    // DMA→VRAM trace: bridge to its start instruction independently of the
-    // cpu/mem traces, then enable. Capturing from boot would drown the
-    // window of interest, so `--dma-trace-from` skips the early uploads.
-    //
-    // `--superfx-trace-from` is the same idea for the GSU: a 200 000-event
-    // cap covers about a frame, so the start point is what picks WHICH
-    // frame. Both are instruction counts, like every `*-trace-from`.
-    //
-    // The two are bridged in start order: bridging to the later one first
-    // would switch the earlier trace on late and silently drop its head.
-    let mut deferred: Vec<(u64, bool)> = Vec::new(); // (start, is_dma)
-    if dma_trace_path.is_some() {
-        deferred.push((dma_trace_from, true));
-    }
-    if superfx_trace_path.is_some() && superfx_trace_from > 0 {
-        deferred.push((superfx_trace_from, false));
-    }
-    deferred.sort_by_key(|&(from, _)| from);
-    for (from, is_dma) in deferred {
-        if let Err(e) = bridge_to(
-            &mut em,
-            from,
-            &mut remaining,
-            until_frame,
-            keep_audio,
-            &mut audio_accum,
-        ) {
-            eprintln!("step warning (pre-trace bridge): {e}");
-            step_failed = true;
-        }
-        let enabled = if is_dma {
-            em.enable_dma_trace(dma_trace_max)
-                .map_err(|e| format!("enable_dma_trace: {e}"))
-        } else {
-            em.enable_superfx_trace(superfx_trace_max)
-                .map_err(|e| format!("enable_superfx_trace: {e}"))
-        };
-        if let Err(e) = enabled {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
-        }
-    }
     // When --audio-out is set, step in chunks and drain the APU's
     // ~16k-sample bounded queue after each chunk; otherwise we'd lose
     // ~99% of audio on any run longer than ~0.5 s of emulated time.
     // The accumulated Vec (started by the input pre-roll) is written to disk
     // after the run.
-    if writers.is_some()
-        && let Err(e) = em.enable_vram_writers()
-    {
-        eprintln!("error: --vram-writers: {e}");
-        return ExitCode::from(1);
-    }
     if let Some(w) = watch.as_mut() {
         let bound = match until_frame {
             Some(frame) => luna_api::ScriptBound::Frame(frame),
@@ -2260,46 +2193,4 @@ fn step_keeping_audio(
         acc.append(&mut em.drain_audio(usize::MAX)?);
     }
     Ok(())
-}
-
-/// Advance to instruction `target`, where a `--*-trace-from` switches its
-/// trace on. With `-n` the run's length is an instruction budget, and the
-/// bridge spends from it. With `--until-frame` the frame is the budget (`-n`
-/// keeps its unused default of 1000): the bridge stops at `target` or at the
-/// end of the frame the run ends on, whichever comes first, and never runs
-/// past it. It used to take `-n` as its budget there too, so every trace
-/// starting after instruction 1000 never switched on (`OpenSNES` 2026-09-29).
-fn bridge_to(
-    em: &mut luna_api::Emulator,
-    target: u64,
-    remaining: &mut u64,
-    until_frame: Option<u64>,
-    keep_audio: bool,
-    acc: &mut Vec<(i16, i16)>,
-) -> Result<(), luna_api::ApiError> {
-    let current = em.instructions_executed();
-    if target <= current {
-        return Ok(());
-    }
-    let Some(end) = until_frame else {
-        let bridge = (target - current).min(*remaining);
-        step_keeping_audio(em, bridge, keep_audio, acc)?;
-        *remaining -= bridge;
-        return Ok(());
-    };
-    loop {
-        let cur = em.instructions_executed();
-        if cur >= target || em.frame_count()? >= end {
-            return Ok(());
-        }
-        // Stops at the next frame boundary or after the budget: one frame's
-        // audio at most, well inside the APU queue.
-        let ran = em.step_until_frame((target - cur).min(luna_api::FRAME_STEP_BUDGET))?;
-        if keep_audio {
-            acc.append(&mut em.drain_audio(usize::MAX)?);
-        }
-        if ran == 0 {
-            return Ok(());
-        }
-    }
 }

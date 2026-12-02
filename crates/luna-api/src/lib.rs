@@ -62,6 +62,7 @@ pub use memory_view::{
     AccessKind, ByteShade, ByteView, FadeSpeed, FindData, FindFilters, HighlightOptions, NavTarget,
     TextTable,
 };
+pub use trace_arm::TraceArm;
 pub use trace_logger::{
     StatusFormat, TRACE_ROWS, TraceCpu, TraceFormatOptions, TraceOptions, TraceRow, auto_format,
 };
@@ -86,6 +87,7 @@ pub mod symbols;
 pub mod ticks;
 pub mod ticks_compare;
 pub mod ticks_intervals;
+mod trace_arm;
 pub mod trace_logger;
 pub mod video;
 mod vocab;
@@ -1556,6 +1558,8 @@ pub struct Emulator {
     /// standing on that PC, and a new call must step off it rather than
     /// report it a second time.
     pub(crate) watch_stood_at: Option<u64>,
+    /// Traces waiting for their instruction ([`Self::arm_trace_at`]).
+    armed_traces: trace_arm::ArmedTraces,
     /// Completed frames of the profile, in order (issue #270).
     profile_series: Vec<ProfileFrame>,
     /// How many of the heaviest frames keep their per-symbol rows.
@@ -1842,6 +1846,7 @@ impl Emulator {
             profile_frames: std::collections::BTreeMap::new(),
             profile_frames_done: 0,
             watch_stood_at: None,
+            armed_traces: trace_arm::ArmedTraces::new(),
             profile_series: Vec::new(),
             profile_worst_keep: 0,
             profile_worst: Vec::new(),
@@ -2144,6 +2149,7 @@ impl Emulator {
                 self.bp_conditions.clear();
                 self.rom_info = Some(info.clone());
                 self.instructions_executed = 0;
+                self.armed_traces.clear();
                 self.rom_hash = rom_hash;
                 self.reset_labels();
                 self.clear_code_log();
@@ -2177,6 +2183,7 @@ impl Emulator {
         snes.apu_real.frozen_writes = spc_frozen;
         snes.clear_access_counters();
         self.instructions_executed = 0;
+        self.armed_traces.clear();
         // The stack watermark measures a run; a reset starts a new one.
         self.stack_low = None;
         // A reset rewinds frame_count to 0; a capture spanning it would have
@@ -2416,6 +2423,9 @@ impl Emulator {
             .then(|| std::mem::take(&mut self.code_log));
         let mut trace = self.trace.active().then(|| std::mem::take(&mut self.trace));
         let (labels, symbols) = (&self.labels, self.symbols.as_ref());
+        let armed = &mut self.armed_traces;
+        let first = self.instructions_executed;
+        let mut arm_at = armed.next_at();
         let snes = self.snes.as_mut().ok_or(ApiError::NoRom)?;
         if let Some(t) = trace.as_ref() {
             t.arm(snes);
@@ -2433,6 +2443,10 @@ impl Emulator {
             while executed < max_steps && !(end_on_stp && snes.cpu.stopped) {
                 if executed & 0xFFF == 0 && interrupt.is_some_and(|f| f.load(Ordering::Relaxed)) {
                     return (None, true);
+                }
+                if first + executed >= arm_at {
+                    armed.fire(first + executed, snes);
+                    arm_at = armed.next_at();
                 }
                 if let Some(stop) = before(snes, executed) {
                     return (Some(stop), false);

@@ -520,7 +520,7 @@ arrival; either way they are `peek_hits` in the `--out` JSON. The two
 options combine (`--peek-at tick_end --until-pc tick_end --hit 120`
 samples 120 ticks and stops on the last). Neither can be combined with
 a `--cpu-trace-from` / `--mem-trace-from` / `--dma-trace-from` /
-`--superfx-trace-from`: those bridge by instruction count. In a `luna
+`--superfx-trace-from`, which count instructions. In a `luna
 test` manifest the same stop is a checkpoint's `at_symbol`
 ([Checkpoints](homebrew-ci.md#checkpoints--beforeafter-assertions)).
 
@@ -784,6 +784,10 @@ head -3 /tmp/cpu.csv
 ```
 
 The same capture is `enable_cpu_trace` / `take_cpu_trace` over MCP.
+
+A trace covers the same span with or without scripted input: `--input`
+and its siblings never move a `-from`, even one that falls before the
+last press.
 
 The window can also end on a frame: with `--until-frame`, every `-from`
 starts where it is asked and the run still stops on that frame (a start
