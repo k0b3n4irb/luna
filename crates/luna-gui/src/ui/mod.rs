@@ -234,6 +234,8 @@ pub(crate) struct UiState<'a> {
     /// Emulated frames per second in tenths, as last reported by the emu
     /// thread; `0` before the first report.
     pub fps_tenths: u32,
+    /// That rate is short of the console's: the counter says so.
+    pub slow: bool,
     pub show_input_config: bool,
     pub show_hotkey_config: bool,
     pub key_bindings: &'a crate::input::KeyBindings,
@@ -432,9 +434,9 @@ impl UiOverlay {
                 );
                 game_rect.set(Some(rect));
                 if state.video.show_fps
-                    && let Some(text) = fps_label(state.fps_tenths, state.paused)
+                    && let Some(text) = fps_label(state.fps_tenths, state.slow, state.paused)
                 {
-                    draw_fps_counter(painter, rect, &text);
+                    draw_fps_counter(painter, rect, &text, state.slow);
                 }
             }
             if state.show_input_config {
@@ -496,24 +498,30 @@ impl UiOverlay {
 }
 
 /// Text of the on-screen frame-rate counter: the emulated frame rate
-/// with one decimal (`60.1 fps`). `None` while paused or before the emu
-/// thread's first report, when there is no rate to show.
-fn fps_label(fps_tenths: u32, paused: bool) -> Option<String> {
+/// with one decimal (`60.1 fps`), followed by `slow` when it is short of
+/// the console's. `None` while paused or before the emu thread's first
+/// report, when there is no rate to show.
+fn fps_label(fps_tenths: u32, slow: bool, paused: bool) -> Option<String> {
     if paused || fps_tenths == 0 {
         return None;
     }
-    Some(format!("{}.{} fps", fps_tenths / 10, fps_tenths % 10))
+    let slow = if slow { " slow" } else { "" };
+    Some(format!("{}.{} fps{slow}", fps_tenths / 10, fps_tenths % 10))
 }
 
 /// Paint the frame-rate counter in the top-right corner of the game
 /// image, on a translucent plate so it reads over any picture.
-fn draw_fps_counter(painter: &egui::Painter, game: egui::Rect, text: &str) {
+fn draw_fps_counter(painter: &egui::Painter, game: egui::Rect, text: &str, slow: bool) {
     const MARGIN: f32 = 6.0;
     const PAD: egui::Vec2 = egui::vec2(5.0, 2.0);
     let galley = painter.layout_no_wrap(
         text.to_owned(),
         egui::FontId::monospace(14.0),
-        egui::Color32::from_rgb(0xFF, 0xE0, 0x40),
+        if slow {
+            egui::Color32::from_rgb(0xFF, 0x50, 0x50)
+        } else {
+            egui::Color32::from_rgb(0xFF, 0xE0, 0x40)
+        },
     );
     let size = galley.size() + PAD * 2.0;
     let plate = egui::Rect::from_min_size(
@@ -537,11 +545,11 @@ mod fps_tests {
 
     #[test]
     fn the_counter_shows_one_decimal_and_hides_when_there_is_no_rate() {
-        assert_eq!(fps_label(601, false).as_deref(), Some("60.1 fps"));
-        assert_eq!(fps_label(500, false).as_deref(), Some("50.0 fps"));
-        assert_eq!(fps_label(87, false).as_deref(), Some("8.7 fps"));
+        assert_eq!(fps_label(601, false, false).as_deref(), Some("60.1 fps"));
+        assert_eq!(fps_label(500, false, false).as_deref(), Some("50.0 fps"));
+        assert_eq!(fps_label(87, true, false).as_deref(), Some("8.7 fps slow"));
         // Paused: the last rate is stale. Before the first report: none yet.
-        assert_eq!(fps_label(601, true), None);
-        assert_eq!(fps_label(0, false), None);
+        assert_eq!(fps_label(601, false, true), None);
+        assert_eq!(fps_label(0, true, false), None);
     }
 }

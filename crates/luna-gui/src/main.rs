@@ -1611,6 +1611,7 @@ impl LunaApp {
             renderer_size,
             checked_scale,
             fps_tenths: self.emu_shared.fps_tenths.load(Ordering::Relaxed),
+            slow: self.emu_shared.slow.load(Ordering::Relaxed),
             show_input_config: self.show_input_config,
             show_hotkey_config: self.show_hotkey_config,
             key_bindings: &self.key_bindings,

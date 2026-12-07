@@ -149,7 +149,9 @@ when a Super Multitap is on port 2. Fixed, Mesen2-like layout:
   frame rate in the top-right corner of the picture, refreshed once a
   second (`60.1 fps` for an NTSC game at full speed, `50.0 fps` for a
   PAL one). A lower figure means the machine cannot keep up with the
-  console. It is hidden while the emulation is paused, never appears in
+  console: below 97 % of the console's rate the counter turns red and
+  reads `48.2 fps slow`, so that a game running slow is not taken for a
+  game that is slow. It is hidden while the emulation is paused, never appears in
   a screenshot, and the choice is kept in `~/.config/luna/video.json`
   (`%APPDATA%\luna\video.json` on Windows).
 - **Video size**: *Settings → Video → Video Size → 1x … 10x* (`Alt+1` …

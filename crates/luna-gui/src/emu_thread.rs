@@ -107,6 +107,9 @@ pub(crate) struct EmuShared {
     /// (601 = 60.1 fps). Written once a second by the emu thread while it
     /// runs, read by the UI for the on-screen counter.
     pub fps_tenths: AtomicU32,
+    /// The last report window ran below [`SLOW_PERCENT`] of the console's
+    /// frame rate.
+    pub slow: AtomicBool,
     /// PPU frame number of the last published picture: the NTSC video
     /// filter's burst phase follows its parity.
     pub frame: AtomicU64,
@@ -147,6 +150,7 @@ impl EmuShared {
             audio_swap: Mutex::new(None),
             audio_swap_pending: AtomicBool::new(false),
             fps_tenths: AtomicU32::new(0),
+            slow: AtomicBool::new(false),
             frame: AtomicU64::new(0),
             audio_tap: Mutex::new(None),
             audio_tap_on: AtomicBool::new(false),
@@ -248,6 +252,8 @@ fn run(
     let mut batches_since_report = 0u64;
     let mut samples_since_report = 0u64;
     let mut frames_since_report = 0u32;
+    // The console's frame rate, as of the last frame produced.
+    let mut nominal_hz = 60.0988_f64;
     // Wall-clock deadline for the next emulated frame (the frame-rate limiter).
     let mut next_frame_at = Instant::now();
     let mut ring_full_count = 0u64;
@@ -527,12 +533,16 @@ fn run(
             ring_full_count += 1;
         }
 
+        if frame_produced {
+            nominal_hz = frame_hz;
+        }
         let report_window = last_report.elapsed();
         if report_window >= Duration::from_secs(1) {
-            shared.fps_tenths.store(
-                fps_tenths(frames_since_report, report_window),
-                Ordering::Relaxed,
-            );
+            let rate = fps_tenths(frames_since_report, report_window);
+            shared.fps_tenths.store(rate, Ordering::Relaxed);
+            shared
+                .slow
+                .store(is_slow(rate, nominal_hz), Ordering::Relaxed);
             eprintln!(
                 "luna-emu: {frames_since_report} fps, {batches_since_report} batches/s, \
                  {samples_since_report} samples/s ({:.1}/frame), ring_full×{ring_full_count}",
@@ -578,6 +588,7 @@ fn run(
     }
 
     shared.fps_tenths.store(0, Ordering::Relaxed);
+    shared.slow.store(false, Ordering::Relaxed);
     eprintln!("luna-emu: exiting");
     if let Ok(mut g) = shared.thread_handle.lock() {
         *g = None;
@@ -587,6 +598,15 @@ fn run(
     // consumer is held by the audio callback of the live stream, so the
     // producer must round-trip across ROM swaps.
     audio
+}
+
+/// Below this share of the console's frame rate the game is running slow.
+const SLOW_PERCENT: f64 = 97.0;
+
+/// Whether `rate_tenths` frames per second (in tenths) falls short of
+/// [`SLOW_PERCENT`] of `nominal_hz`.
+fn is_slow(rate_tenths: u32, nominal_hz: f64) -> bool {
+    f64::from(rate_tenths) < nominal_hz * 10.0 * SLOW_PERCENT / 100.0
 }
 
 /// `frames` produced over `window`, as frames per second in tenths.
@@ -601,6 +621,16 @@ fn fps_tenths(frames: u32, window: Duration) -> u32 {
 #[cfg(test)]
 mod fps_tests {
     use super::*;
+
+    #[test]
+    fn a_rate_under_97_percent_of_the_console_is_slow() {
+        // NTSC: 97 % of 60.0988 Hz is 58.30; PAL: 97 % of 50.007 is 48.51.
+        assert!(is_slow(582, 60.0988));
+        assert!(!is_slow(583, 60.0988));
+        assert!(!is_slow(601, 60.0988));
+        assert!(is_slow(485, 50.007));
+        assert!(!is_slow(486, 50.007));
+    }
 
     #[test]
     fn the_rate_is_frames_over_the_real_window_not_over_one_second() {
