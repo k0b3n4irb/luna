@@ -28,6 +28,13 @@ ignore = [
     "RUSTSEC-2025-0141",
     # Unmaintained, transitive, no safe upgrade path published:
     "RUSTSEC-2026-0192", # ttf-parser (via winit -> sctk-adwaita)
+    # chrono is unmaintained upstream (the advisory covers every
+    # version, so there is no version to move to). Transitive only: rmcp
+    # (the MCP server) and schemars (the API's JSON schemas) depend on it
+    # (`cargo tree -i chrono`); no luna crate names it. No vulnerability
+    # is reported. Re-evaluate at each rmcp / schemars bump; the advisory
+    # names jiff and time as alternatives.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
