@@ -666,6 +666,40 @@ fn profile_names_code_running_in_ram_apart_from_the_data_label_beside_it() {
 }
 
 #[test]
+fn profile_names_a_routine_the_sym_links_to_run_from_ram() {
+    // The same program as above, but its `.sym` says the page is a RAM
+    // section of its own (code linked to run from RAM, as a Super FX
+    // game's present routine is): the row keeps the routine's name instead
+    // of the page's, and a local label inside it folds onto it.
+    let mut code = vec![0x78, 0x18, 0xFB]; // sei ; clc ; xce
+    for (i, b) in [0xEA, 0xEA, 0x4C, 0x00, 0x0E].iter().enumerate() {
+        code.extend([0xA9, *b, 0x8F, i as u8, 0x0E, 0x7E]);
+    }
+    code.extend([0x5C, 0x00, 0x0E, 0x7E]);
+    let mut e = Emulator::new();
+    e.load_rom_bytes(demo_lorom_with(&code, None)).unwrap();
+    e.load_symbols_str(
+        "[labels]\n00:8000 main\n7E:0D00 data_var\n7E:0E00 ram_routine\n\
+         [ramsections]\n7e:0c00 0e00 00000100 .ram_code_space\n",
+    );
+    e.enable_profile().unwrap();
+    e.step(300).unwrap();
+    let r = e.take_profile().unwrap();
+    let ram = r
+        .entries
+        .iter()
+        .find(|x| x.symbol == "ram_routine")
+        .unwrap_or_else(|| panic!("the RAM routine lost its name: {r:?}"));
+    assert!(ram.wram && ram.mclk > 0 && ram.addr == 0x7E_0E00, "{ram:?}");
+    assert!(
+        r.entries
+            .iter()
+            .all(|x| !x.symbol.starts_with("[code in RAM]")),
+        "a page row stands where a routine is named: {r:?}"
+    );
+}
+
+#[test]
 fn profile_reports_the_cost_per_frame() {
     // `OpenSNES` R-B: each row's worst / mean completed frame. On the
     // idle ROM `main` runs once, in the first frame; the handler and

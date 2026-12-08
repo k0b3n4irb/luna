@@ -698,12 +698,14 @@ to the 256-byte page row (`$00:8200 (no symbol)`). The row's `addr` is the
 label's own.
 
 **Code that runs from RAM.** A PC in WRAM (`$7E`/`$7F`, or the low 8 KB mirror in the system banks) is code
-copied there, such as the `MVN` block move a `memcpy` writes on the stack. It never folds onto a label:
-a data label near the address says nothing about code, and it used to take the cost (a `memcpy` of 37 000
-master clocks a frame showed under a variable, and moved from one variable to the next when RAM grew). Each
-256-byte page of such code gets its own row, `[code in RAM] $7E:0E00`, with `"wram": true` in the JSON
-(`addr` is the page, the low-RAM mirror counted as bank `$7E`). To know which routine ran there, read the
-caller's row, or `--call-stack` on a `state` run.
+that runs from RAM. When the `.sym` links it there (its `[ramsections]` hold the PC, as the routines a Super FX
+game keeps in RAM do), the row carries the routine's own name, like any other code. When it is code
+copied there at run time, such as the `MVN` block move a `memcpy` writes on the stack, it lies in no
+section of the `.sym` and never folds onto a label: a data label near the address says nothing about code,
+and it used to take the cost (a `memcpy` of 37 000 master clocks a frame showed under a variable, and moved
+from one variable to the next when RAM grew). Each 256-byte page of such code gets its own row,
+`[code in RAM] $7E:0E00`, with `"wram": true` in the JSON (`addr` is the page, the low-RAM mirror counted as
+bank `$7E`). To know which routine ran there, read the caller's row, or `--call-stack` on a `state` run.
 
 > **Local labels split a routine's row.** An assembler that emits its
 > internal labels (WLA-DX writes `NmiHandler@oam_done`, `@mp5_done`, …)

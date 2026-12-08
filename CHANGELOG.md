@@ -7,6 +7,7 @@ fast-forwarded to (binaries attached by CI). Format inspired by
 
 ## [Unreleased]
 
+- fix(profile): a routine the `.sym` links to run from RAM (a PC and its label in one of the `.sym`'s `[ramsections]`, as a Super FX game's present routine and its interrupt blobs in `$7E:FD00-FFFF`) is named again, with its local labels folding as elsewhere. v1.45.0 (and e395063 before it) gave every RAM PC a `[code in RAM]` page row, so `--budget gsu_present_step=…` said "never ran". Code copied to the stack or to free RAM at run time, in no section, keeps its page row.
 ## [1.45.0] — 2026-12-08
 
 Accuracy and tooling release. The headline: a palette uploaded by DMA is now judged byte by byte

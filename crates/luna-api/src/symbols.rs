@@ -117,6 +117,11 @@ pub struct SymbolTable {
     /// The loaded cartridge's own ROM mirrors, when its mapping is fixed;
     /// `None` = the bank-only rule of [`Self::rom_mirrors`].
     rom_map: Option<RomMirrorMap>,
+    /// The RAM the program reserves for itself, from the `.sym`'s
+    /// `[ramsections]`: `(first, one past the last)` byte, as bank `$7E`
+    /// addresses (the low-RAM mirror folded in). Code linked to run from
+    /// RAM lives in one of these.
+    ram_sections: Vec<(u32, u32)>,
 }
 
 /// Which banks show the same ROM byte, per 32 KB half-bank, read from the
@@ -184,9 +189,11 @@ impl SymbolTable {
         enum Section {
             Labels,
             Definitions,
+            RamSections,
             Other,
         }
         let mut entries: Vec<Entry> = Vec::new();
+        let mut ram_sections: Vec<(u32, u32)> = Vec::new();
         let mut section = Section::Other;
         for line in text.lines() {
             let line = line.trim();
@@ -197,6 +204,7 @@ impl SymbolTable {
                 section = match s.to_ascii_lowercase().as_str() {
                     "labels" | "symbols" | "exports" => Section::Labels,
                     "definitions" => Section::Definitions,
+                    "ramsections" => Section::RamSections,
                     _ => Section::Other,
                 };
                 continue;
@@ -250,10 +258,72 @@ impl SymbolTable {
                         kind: SymbolKind::Constant,
                     });
                 }
+                Section::RamSections => {
+                    // `BB:OOOO AAAA SSSSSSSS name` — bank, file offset, the
+                    // CPU address in that bank, the size.
+                    let mut f = line.split_whitespace();
+                    let (Some(at), Some(addr), Some(size)) = (f.next(), f.next(), f.next()) else {
+                        continue;
+                    };
+                    let (Some((bank, _)), Ok(addr), Ok(size)) = (
+                        at.split_once(':'),
+                        u32::from_str_radix(addr, 16),
+                        u32::from_str_radix(size, 16),
+                    ) else {
+                        continue;
+                    };
+                    let Ok(bank) = u32::from_str_radix(bank, 16) else {
+                        continue;
+                    };
+                    let start = Self::fold_low_ram((bank << 16) | addr);
+                    ram_sections.push((start, start.saturating_add(size)));
+                }
                 Section::Other => {}
             }
         }
-        Self::build(entries)
+        let mut table = Self::build(entries);
+        table.ram_sections = ram_sections;
+        table
+    }
+
+    /// `addr` with the 8 KB low-RAM mirror of banks `$00-$3F` / `$80-$BF`
+    /// read as `$7E:0000-1FFF`.
+    const fn fold_low_ram(addr: u32) -> u32 {
+        let (bank, off) = (addr >> 16, addr & 0xFFFF);
+        if matches!(bank, 0x00..=0x3F | 0x80..=0xBF) && off < 0x2000 {
+            0x7E_0000 | off
+        } else {
+            addr
+        }
+    }
+
+    /// The label that names a PC executing from RAM, as `(name, address)`:
+    /// the nearest label at or below it, provided the PC lies in a RAM
+    /// section of the `.sym` and the label in the same one. Code the
+    /// program linked to run from RAM is there (its routines are named); code
+    /// copied at run time onto the stack or into free RAM is in none, and a
+    /// variable's label beside it says nothing about it.
+    #[must_use]
+    pub(crate) fn ram_code_label(&self, pc: u32) -> Option<(&str, u32)> {
+        let at = Self::fold_low_ram(pc & 0x00FF_FFFF);
+        let &(start, _) = self
+            .ram_sections
+            .iter()
+            .find(|&&(s, e)| s <= at && at < e)?;
+        // The label may sit in either mirror of the low RAM: ask both.
+        let low_mirror = if at >> 16 == 0x7E && at & 0xFFFF < 0x2000 {
+            at & 0xFFFF
+        } else {
+            at
+        };
+        [at, pc & 0x00FF_FFFF, low_mirror]
+            .into_iter()
+            .filter_map(|probe| self.nearest_label(probe))
+            .filter(|&(_, label)| {
+                let label = Self::fold_low_ram(label);
+                start <= label && label <= at
+            })
+            .max_by_key(|&(_, label)| Self::fold_low_ram(label))
     }
 
     /// Dedup (first definition wins per space, wlalink emits duplicates
@@ -306,6 +376,7 @@ impl SymbolTable {
             cpu_by_addr,
             aram_by_addr,
             rom_map: None,
+            ram_sections: Vec::new(),
         }
     }
 
@@ -336,8 +407,10 @@ impl SymbolTable {
             .collect();
         entries.extend(other.entries.into_iter().filter(|e| e.space == space));
         let rom_map = self.rom_map.take();
+        let ram_sections = std::mem::take(&mut self.ram_sections);
         *self = Self::build(entries);
         self.rom_map = rom_map;
+        self.ram_sections = ram_sections;
     }
 
     /// Number of symbols in the table (labels + constants, both spaces).
@@ -826,5 +899,47 @@ version 1
         for i in (0..10_000u32).step_by(997) {
             assert!(t.resolve(&format!("label_{i}")).is_some());
         }
+    }
+
+    #[test]
+    fn a_pc_in_a_ram_section_takes_the_label_of_that_section() {
+        let t = SymbolTable::parse(
+            "[labels]\n7e:0d00 data_var\n7e:fd00 RamCodeStart\n7e:fd0f present_step\n\
+             7e:fd1a present_step@go\n7e:ff7b RamCodeEnd\n\
+             [ramsections]\n7e:dd00 fd00 00000300 .ram_code_space\n00:0300 0300 00000220 .oam_buffer\n",
+        );
+        // Inside the section: the nearest label at or below it, local ones included.
+        assert_eq!(
+            t.ram_code_label(0x7E_FD20),
+            Some(("present_step@go", 0x7E_FD1A))
+        );
+        assert_eq!(
+            t.ram_code_label(0x7E_FD0F),
+            Some(("present_step", 0x7E_FD0F))
+        );
+        // The section runs to $7E:FFFF ($FD00 + $300): the end label is still in it.
+        assert_eq!(t.ram_code_label(0x7E_FF80), Some(("RamCodeEnd", 0x7E_FF7B)));
+        // Outside every section (the stack): the variable's label does not apply.
+        assert_eq!(t.ram_code_label(0x7E_0E40), None);
+        // A section reached through the low-RAM mirror counts as $7E.
+        let m = SymbolTable::parse(
+            "[labels]\n00:0300 oam_buffer\n[ramsections]\n00:0300 0300 00000220 .oam_buffer\n",
+        );
+        assert_eq!(m.ram_code_label(0x00_0310), Some(("oam_buffer", 0x00_0300)));
+        assert_eq!(m.ram_code_label(0x7E_0310), Some(("oam_buffer", 0x00_0300)));
+    }
+
+    #[test]
+    fn a_label_below_the_section_does_not_name_a_pc_in_it() {
+        let t = SymbolTable::parse(
+            "[labels]\n7e:0100 before\n[ramsections]\n7e:0200 0200 00000100 .code\n",
+        );
+        assert_eq!(t.ram_code_label(0x7E_0240), None);
+        // And past the section's end (it stops at $7E:02FF): free RAM, no name.
+        let u = SymbolTable::parse(
+            "[labels]\n7e:0200 code\n[ramsections]\n7e:0200 0200 00000100 .code\n",
+        );
+        assert_eq!(u.ram_code_label(0x7E_02FF), Some(("code", 0x7E_0200)));
+        assert_eq!(u.ram_code_label(0x7E_0300), None);
     }
 }

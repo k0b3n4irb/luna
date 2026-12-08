@@ -5898,13 +5898,20 @@ impl Emulator {
         Ok(())
     }
 
-    /// The row a profiled PC folds onto: a PC executing from RAM goes to its
-    /// own `[code in RAM]` page row (a data label near it says nothing about
-    /// code); any other PC goes to the nearest loaded `.sym` label at or
-    /// below it in the same bank — and, for a PC in ROM, in the banks that
-    /// mirror it, never a RAM label — else its 256-byte page.
+    /// The row a profiled PC folds onto. A PC executing from RAM goes to the
+    /// label of the routine the `.sym` links there (the PC and the label
+    /// both in one of its `[ramsections]`: a game's RAM-resident routines
+    /// are named); in no such section (code copied at run time onto the
+    /// stack, say) it goes to its own `[code in RAM]` page row, since a data
+    /// label near it says nothing about code. Any other PC goes to the
+    /// nearest loaded `.sym` label at or below it in the same bank — and,
+    /// for a PC in ROM, in the banks that mirror it, never a RAM label —
+    /// else its 256-byte page.
     fn profile_key(syms: Option<&SymbolTable>, pc: u32) -> (String, u32) {
         if let Some(page) = ram_page(pc) {
+            if let Some((name, addr)) = syms.and_then(|t| t.ram_code_label(pc)) {
+                return (name.to_string(), addr);
+            }
             return (
                 format!("[code in RAM] ${:02X}:{:04X}", page >> 16, page & 0xFFFF),
                 page,
