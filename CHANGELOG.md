@@ -7,6 +7,33 @@ fast-forwarded to (binaries attached by CI). Format inspired by
 
 ## [Unreleased]
 
+## [1.45.0] — 2026-12-08
+
+Accuracy and tooling release. The headline: a palette uploaded by DMA is now judged byte by byte
+at its own clock, as ares and Mesen2 do, so `color_hicolor_1792` at HTIME 80 matches Mesen2
+(101 910 pixels differ before, 0 after; 100 and 110 stay at 0). Still open, measured on HTIME
+variants of the OpenSNES example against Mesen2, 114 688 pixels: 128 (the example's value) 3 438,
+150 33 676, 175 25 404; the cause is the start of the DMA and the IRQ entry. The traces now cover
+a scripted-input replay, `luna strict` has its R13, the live audio holds up on a saturated
+machine, and `--power-on random` draws the PPU registers too.
+
+- **BREAKING (a CLI behaviour that contradicted its documentation):** `--poke` at an address that is
+  not WRAM was announced as done and wrote nothing; it is now refused before the run, exit 2.
+- **BREAKING for scripts that rely on a `random` start:** `--power-on random[=seed]` draws the PPU
+  registers (see below), so a ROM that never initialised them now starts from other values.
+  `zero` and `ones` are byte-identical.
+- chore(deps): `serde_json` 1.0.157 (RUSTSEC-2026-0649 and -0650, a `RawValue` read from a map and
+  a nested one), `pin-project-lite` 0.2.19 (0.2.17 was yanked); `chrono`, reported unmaintained
+  (RUSTSEC-2026-0543, no version to move to), is ignored in `deny.toml` with its reason: it is
+  transitive (rmcp, schemars) and no luna crate names it.
+
+- A DMA'd CGRAM (`$2122`) byte is gated and flushed at its own master clock, not at the burst's
+  start: ares steps 8 clocks per byte and writes at the end of the slot (byte i at P + 8 (i + 1)),
+  Mesen2 agrees. A palette upload that runs over the end of a picture line is now cut at the line,
+  so the words that land on the next line from dot 22 (H 88) to dot 274 (H 1096) are redirected
+  to the PPU's fetch like a CPU write, and the line it started on is drawn whole in the old
+  palette. Cost unchanged (same end clock as the lump). Residual: the DRAM refresh is not in the
+  fast-path beam (hdma_ares_audit row 20).
 - `--power-on random[=seed]` now randomises the picture registers too, as ares does on power: the BG tilemap and character bases and tile sizes, the scrolls and their latches, the window selects, positions and logic, TM/TS/TMW/TSW, CGWSEL, CGADSUB, the fixed colour (COLDATA), MOSAIC, OBSEL and the VRAM/OAM/CGRAM data latches. A ROM that never sets one of them no longer passes by luck of an all-zero PPU. INIDISP stays forced blank, BGMODE's mode stays 0; `zero` and `ones` are byte-identical; a seed still gives the same RAM and earlier registers as before. No new option, no save-state change.
 - fix(state): `--poke` (with `--poke-at`, also in `profile`, `record`, `strict`) at an address that is not WRAM (`$7E`/`$7F` or the low-RAM mirror) is refused before the run, with the address and the rule, exit 2; it used to print "poked N value(s)" and write nothing. The line now counts the bytes written. The MCP `poke_memory` and the API doc say that non-WRAM bytes are ignored and `written` counts only those that landed; `luna_api::wram_poke_index` tests an address.
 - fix(state): with `--input` (and `--input2` …, `--mouse`, `--superscope`), `--cpu-trace`, `--mem-trace`, `--dma-trace` and `--superfx-trace --superfx-trace-from` covered only what came after the last scripted event: the traces were switched on once the script had been replayed, so the rest was missing, with exit 0, and a `--*-trace-from` inside the replay was pushed to its end. Each trace now starts at its instruction with or without input. The traces no longer disturb each other either, with or without input: a later `--cpu-trace-from` restarted the memory trace at its own start and switched the DMA trace on there. Under `--vram-writers`, a `--*-trace-from` also stepped to its start outside the script and ahead of the writers' capture; it no longer does. API: `Emulator::arm_trace_at`.
@@ -19,6 +46,7 @@ fast-forwarded to (binaries attached by CI). Format inspired by
 - `tools/console-costs.py`: what the console charges, measured on luna with throw-away LoROM probes (no ROM needed): opcode fetch and data reads at each bus speed, `MVN` per byte, general DMA (setup and per byte), the multiplier and divider's wait, the DRAM refresh and the frame length. Every figure is the difference of two `luna state --until-pc` snapshots, so a change in the emulator moves it.
 - GUI: second pass on the look. The debugger windows lay their panels out as cards on the window colour, with the accent on the active tab and on hover; section titles are semi-bold, table headings small and dim; the toolbar, status bar, main-window menus (Open ROM, Reload, Quit, Pause, Fullscreen, Step frame, Reset, screenshot) and the debugger's workspace menu carry Lucide icons, and the debugger window's title bar uses them. Register fields size to the font. Same line counts as before.
 - GUI: a new look for the debugger windows and menus. Colours, radii, spacing and type sizes come from one set of tokens (`ui/theme.rs`); Inter (text) and JetBrains Mono (addresses, registers) are embedded (SIL OFL 1.1); the toolbar and status bar use Lucide icons (ISC). The release binary grows by about 2.2 MB. Licences in `NOTICE`.
+
 ## [1.44.0] — 2026-11-14
 
 Second-opinion pass: the 26 OpenSNES example ROMs, luna `a029ef7` against Mesen2, one screen per
@@ -41,13 +69,6 @@ Not compared against ares in this release (no ares binary was available).
   column of `--frames-out`), the DRAM refresh that fell while the CPU was parked in `WAI` / `STP`.
   `idle_mclk + refresh_in_wai_mclk` is the time parked; `idle_mclk` keeps its meaning.
 - docs: the PPU grade reads B+ (was A) until a hardware reference judges it; "pixel-exact" now says it agrees with the corpus reference PNGs, which are emulator captures of unverified provenance, and the open findings (`color_hicolor_1792` vs Mesen2 and ares, per-byte CGRAM gate, three unexplained PNG exceptions) are listed in the scorecard row.
-- A DMA'd CGRAM (`$2122`) byte is gated and flushed at its own master clock, not at the burst's
-  start: ares steps 8 clocks per byte and writes at the end of the slot (byte i at P + 8 (i + 1)),
-  Mesen2 agrees. A palette upload that runs over the end of a picture line is now cut at the line,
-  so the words that land on the next line from dot 22 (H 88) to dot 274 (H 1096) are redirected
-  to the PPU's fetch like a CPU write, and the line it started on is drawn whole in the old
-  palette. Cost unchanged (same end clock as the lump). Residual: the DRAM refresh is not in the
-  fast-path beam (hdma_ares_audit row 20).
 
 - `luna race-sweep ROM --from SPEC --to SPEC --until-pc SPEC|--until-frame N --compare SPEC[:COUNT]`
   (`--kind nmi|irq|both`, `--hit`, `--warm-until-pc` / `--warm-hit` / `--warm-frames`, `--until-hit`,
