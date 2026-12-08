@@ -39,7 +39,7 @@ pub use snes::{
     CpuTraceEvent, CpuTraceLog, FetchPoint, GsuBusAccess, GsuBusEvent, GsuBusLog, MailboxEvent,
     MailboxEventKind, MemEventKind, MemOrigin, MemTraceEvent, MemTraceFilter, MemTraceLog, Profile,
     ProfileFrameTime, ProfileSample, Sa1LogEvent, Snes, StepAccess, UnsupportedMapper,
-    VramCpuWrite,
+    VramCpuWrite, wram_poke_index,
 };
 
 /// A placeholder [`Mapper`] trait object that owns no ROM and claims no

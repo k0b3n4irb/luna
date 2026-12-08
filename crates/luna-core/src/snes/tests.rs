@@ -394,7 +394,47 @@ fn random_power_on_also_randomises_ppu_registers_and_latches() {
         0,
         "overscan and interlace come up clear"
     );
-    assert_eq!(a.ppu.bgmode, 0, "BGMODE comes up 0");
+    assert_eq!(a.ppu.bgmode & 0x0F, 0, "BGMODE mode and priority come up 0");
+}
+
+#[test]
+fn random_power_on_randomises_layer_window_and_colour_math_registers() {
+    use crate::power::PowerOnState;
+    let mk = |st| Snes::try_from_cartridge_with(demo_lorom(), st).expect("snes");
+    let snap = |s: &Snes| {
+        let p = &s.ppu;
+        (
+            (p.coldata_r, p.coldata_g, p.coldata_b),
+            (p.cgwsel, p.cgadsub),
+            (p.w12sel, p.w34sel, p.wobjsel, p.wh0, p.wh1, p.wh2, p.wh3),
+            (p.tm, p.ts, p.tmw, p.tsw, p.obsel, p.mosaic, p.wbglog),
+            (p.bg[0].h_scroll, p.bg[1].tilemap_addr_words, p.m7_latch),
+        )
+    };
+    let zero = mk(PowerOnState::Zero);
+    assert_eq!(
+        snap(&zero),
+        (
+            (0, 0, 0),
+            (0, 0),
+            (0, 0, 0, 0, 0, 0, 0),
+            (31, 0, 0, 0, 0, 0, 0),
+            (0, 0, 0)
+        ),
+        "zero power-on leaves every register at its old value"
+    );
+    let a = mk(PowerOnState::Random { seed: 7 });
+    let b = mk(PowerOnState::Random { seed: 7 });
+    let c = mk(PowerOnState::Random { seed: 8 });
+    assert_eq!(snap(&a), snap(&b), "same seed, same registers");
+    let (sa, sc) = (snap(&a), snap(&c));
+    assert_ne!(sa.0, sc.0, "COLDATA differs between seeds");
+    assert_ne!(sa.1, sc.1, "CGWSEL/CGADSUB differ between seeds");
+    assert_ne!(sa.2, sc.2, "window registers differ between seeds");
+    assert_ne!(sa, snap(&zero));
+    assert_eq!(a.ppu.inidisp, zero.ppu.inidisp, "INIDISP untouched");
+    assert_eq!(a.ppu.bgmode & 0x0F, 0, "BGMODE mode/priority stay 0");
+    assert_eq!(a.ppu.cgwsel & 0x0C, 0, "CGWSEL unused bits clear");
 }
 
 #[test]

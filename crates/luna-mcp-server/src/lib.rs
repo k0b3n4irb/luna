@@ -806,7 +806,8 @@ pub struct MemoryResult {
 /// `poke_memory` result.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct PokeResult {
-    /// Bytes actually written (non-WRAM addresses are skipped).
+    /// Bytes actually written: bytes at non-WRAM addresses are ignored and
+    /// not counted, so `written < data.len()` means some did not land.
     pub written: usize,
 }
 
@@ -2886,7 +2887,8 @@ impl LunaServer {
     #[rmcp::tool(
         description = "Write bytes directly into WRAM ($7E-$7F or the $00-3F/$80-BF \
                                 low-RAM mirror) — inject a test state without a save-state. \
-                                Returns bytes written (non-WRAM addresses are skipped)."
+                                A byte at a non-WRAM address is ignored, not written; \
+                                the result's `written` counts only the bytes that landed."
     )]
     async fn poke_memory(
         &self,

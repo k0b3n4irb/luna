@@ -38,7 +38,7 @@ pub use luna_core::{
     Dsp1TraceEvent, Dsp1TraceKind, GsuBusAccess, GsuBusEvent, MailboxEvent, MailboxEventKind,
     MapperKind, MemEventKind, MemOrigin, MemTraceEvent, MemTraceFilter, Profile, ProfileSample,
     Sa1LogEvent, Sa1SideEvent, Sa1Stats, Sa1TraceEvent, Spc700TraceEvent, SuperFxJob,
-    SuperFxTraceEvent, WatchSpace,
+    SuperFxTraceEvent, WatchSpace, wram_poke_index,
 };
 /// Decoded BG tilemap image (Tilemap Viewer), re-exported so the GUI uses
 /// `luna_api::TilemapImage` rather than depending on `luna-ppu`.
@@ -3706,7 +3706,10 @@ impl Emulator {
 
     /// Debug poke (L8): write bytes into WRAM (`$7E-$7F` or the `$00-3F`/
     /// `$80-BF` low-RAM mirror) directly — inject a test state without a full
-    /// save-state. Returns bytes written (non-WRAM addresses are skipped).
+    /// save-state. Returns the bytes actually written: a byte at a non-WRAM
+    /// address is silently skipped and not counted, so a count below
+    /// `data.len()` means some of it did not land (see [`wram_poke_index`]
+    /// to test an address first).
     pub fn poke_memory(&mut self, bank: u8, offset: u16, data: &[u8]) -> Result<usize, ApiError> {
         let snes = self.snes.as_mut().ok_or(ApiError::NoRom)?;
         Ok(snes.dbg_poke_bytes(bank, offset, data))

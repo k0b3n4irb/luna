@@ -89,6 +89,13 @@ impl Vram {
         }
     }
 
+    /// Set the read prefetch buffer — used only by the power-on
+    /// randomisation (ares `latch.vram = random()`).
+    pub const fn set_prefetch(&mut self, word: u16) {
+        self.prefetch_lo = word as u8;
+        self.prefetch_hi = (word >> 8) as u8;
+    }
+
     /// The whole 64 KB backing store, mutable — for power-on fills
     /// (issue #224). Bypasses the port state machine like `poke`.
     pub fn raw_mut(&mut self) -> &mut [u8] {
@@ -399,6 +406,12 @@ impl Cgram {
         self.high_pending = pending;
     }
 
+    /// Set the low-byte write latch — used only by the power-on
+    /// randomisation (ares `latch.cgram = random()`).
+    pub const fn set_latch(&mut self, value: u8) {
+        self.latch = value;
+    }
+
     /// Whether the next [`Self::read_at`] will return the HIGH byte of the
     /// current word (the PPU read path needs this to apply the partial
     /// PPU2-MDR update — the high read only drives bits 0-6).
@@ -476,6 +489,14 @@ pub struct Oam {
     /// rotating which sprites win the per-line priority/limit contest
     /// (ares `object.cpp:6-9`).
     pub priority_rotation: bool,
+}
+
+impl Oam {
+    /// Set the data latch — used only by the power-on randomisation (ares
+    /// `latch.oam = random()`).
+    pub const fn set_latch(&mut self, value: u8) {
+        self.latch = value;
+    }
 }
 
 impl Default for Oam {

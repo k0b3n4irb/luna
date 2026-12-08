@@ -1309,6 +1309,13 @@ impl Ppu {
         self.bgofs_ppu1 = value;
     }
 
+    /// Set the two shared BG-scroll latches — used only by the power-on
+    /// randomisation (ares `latch.bgofsPPU1 = random()`, `bgofsPPU2`, 3 bits).
+    pub const fn set_bgofs_latches(&mut self, ppu1: u8, ppu2: u8) {
+        self.bgofs_ppu1 = ppu1;
+        self.bgofs_ppu2 = ppu2 & 7;
+    }
+
     /// Mode-7 write-twice helper. Returns the new 16-bit value
     /// composed of `(latch_low, value_high)` and advances the
     /// shared latch. The Mode-7 latch is *separate* from the BG

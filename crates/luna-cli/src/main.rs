@@ -637,7 +637,8 @@ enum Command {
         poke_hit: Vec<u64>,
         /// Bytes to write at the `--poke-at` before it: `NAME=HEX` or
         /// `BANK:OFFSET=HEX`, the `--assert` grammar — hex bytes in memory
-        /// order, so a 16-bit `$0140` is `4001`. Repeatable.
+        /// order, so a 16-bit `$0140` is `4001`. WRAM only (`$7E`/`$7F` or the low
+        /// RAM mirror): any other address is refused, exit 2. Repeatable.
         #[arg(long = "poke", requires = "poke_at")]
         poke: Vec<String>,
         /// Force an NMI just BEFORE the instruction at this routine
@@ -1040,7 +1041,8 @@ enum Command {
         )]
         poke_hit: Vec<u64>,
         /// Bytes to write at the `--poke-at` before it: `NAME=HEX` or
-        /// `BANK:OFFSET=HEX`, hex bytes in memory order. Repeatable.
+        /// `BANK:OFFSET=HEX`, hex bytes in memory order. WRAM only (`$7E`/`$7F` or
+        /// the low-RAM mirror): any other address is refused, exit 2. Repeatable.
         #[arg(long = "poke", requires = "poke_at")]
         poke: Vec<String>,
         /// Force an NMI just BEFORE the instruction at this routine
@@ -1289,7 +1291,8 @@ enum Command {
         )]
         poke_hit: Vec<u64>,
         /// Bytes to write at the `--poke-at` before it: `NAME=HEX` or
-        /// `BANK:OFFSET=HEX`, hex bytes in memory order. Repeatable.
+        /// `BANK:OFFSET=HEX`, hex bytes in memory order. WRAM only (`$7E`/`$7F` or
+        /// the low-RAM mirror): any other address is refused, exit 2. Repeatable.
         #[arg(long = "poke", requires = "poke_at")]
         poke: Vec<String>,
         /// Force an NMI just BEFORE the instruction at this routine

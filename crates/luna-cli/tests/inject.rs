@@ -376,3 +376,47 @@ fn a_manifest_injects_and_a_refusal_fails_it() {
         text(&out)
     );
 }
+
+/// `--poke` at an address that is not WRAM is refused before the run, with
+/// exit 2 and a message naming the address and the rule; a WRAM poke lands
+/// and the line counts the bytes written.
+#[test]
+fn a_poke_outside_wram_is_refused_and_a_wram_poke_lands() {
+    let dir = fresh_dir("poke_wram");
+    let rom = loop_rom(&dir, false, false);
+    let out = luna(
+        &rom,
+        &[
+            "--poke-at",
+            "main",
+            "--poke",
+            "00:2132=FF",
+            "--until-pc",
+            "main",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("$002132 is not WRAM") && err.contains("$7E/$7F"),
+        "{}",
+        text(&out)
+    );
+    let ok = luna(
+        &rom,
+        &[
+            "--poke-at",
+            "inc_a",
+            "--poke",
+            "7e:0010=05",
+            "--until-pc",
+            "inc_b",
+        ],
+    );
+    assert!(ok.status.success(), "{}", text(&ok));
+    assert!(
+        String::from_utf8_lossy(&ok.stderr).contains("poked 1 value(s) at inc_a hit 1"),
+        "{}",
+        text(&ok)
+    );
+}

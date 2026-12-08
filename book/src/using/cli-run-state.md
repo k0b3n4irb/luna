@@ -84,6 +84,25 @@ hardware and both references do. `random` also draws the PPU registers
 and latches that come up undefined (ares does; `zero` and `ones` leave
 them at their defaults).
 
+**Random power-on also draws the picture registers.** A program that
+forgets to initialise COLDATA, CGWSEL, CGADSUB, the windows, TM/TS and
+TMW/TSW, OBSEL, MOSAIC, the BG tilemap and character bases, the scrolls
+(and their write-twice latches) or the OAM/VRAM/CGRAM latches always
+passes on an all-zero PPU, and shows garbage on a console. With
+`--power-on random[=seed]` each of them starts at a seeded random value
+within its hardware range, as ares does on power (`Background`, `Object`,
+`Window`, `DAC` and `Mosaic` `power()`); Mesen2's `RandomizeState` covers
+the same fields, and where they differ ares wins (INIDISP stays forced
+blank at brightness 0, BGMODE's mode and BG3-priority bits stay 0). The
+same seed gives the same registers; `zero` and `ones` are unchanged. There
+is no new option. Compare two seeds at the entry of a ROM:
+
+```bash
+luna state game.sfc --power-on random=1 --until-pc main --out a.json
+luna state game.sfc --power-on random=2 --until-pc main --out b.json
+diff <(jq .ppu a.json) <(jq .ppu b.json)   # registers the ROM never set differ
+```
+
 The cartridge's own RAM follows the same rule when **no battery keeps
 it**: a Super FX board's Game Pak RAM (`$70:0000`), an SA-1 board's
 BW-RAM (`$40:0000`) and I-RAM (`$00:3000`), the save RAM of a `ROM+RAM`
@@ -484,7 +503,11 @@ the routine. It is for the branch a game does not reach by itself in a
 test — the ball in front of a goal, a counter one step from its limit —
 without test code in the ROM and without a save state that breaks at
 every rebuild. On the same routine the order is: writes, then
-`--peek-at` reads, then the `--until-pc` stop.
+`--peek-at` reads, then the `--until-pc` stop. A `--poke` writes WRAM
+only (`$7E`/`$7F`, or `$0000-$1FFF` of banks `$00-$3F`/`$80-$BF`): any
+other address (a PPU register, ROM) is refused before the run starts,
+with the address and the rule in the message, exit 2, and the "poked N
+value(s)" line counts the bytes actually written.
 
 ```bash
 luna state --poke-at tick --poke-hit 2 --poke half_a=10 \

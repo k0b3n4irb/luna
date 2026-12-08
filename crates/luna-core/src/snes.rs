@@ -1015,8 +1015,8 @@ impl Snes {
     }
 
     /// Fill every RAM array per `power_on` from one seeded generator in a
-    /// fixed order (WRAM, VRAM, CGRAM, OAM, ARAM, the registers, then the
-    /// cartridge RAM) — a seed reproduces the exact machine. CGRAM entries
+    /// fixed order (WRAM, VRAM, CGRAM, OAM, ARAM, the first registers, the
+    /// cartridge RAM, then the layer/window/colour-math registers) — a seed reproduces the exact machine. CGRAM entries
     /// keep 15 bits (ares `ppu.cpp:124`).
     ///
     /// The cartridge RAM comes last so a seed still yields the WRAM it
@@ -1039,6 +1039,75 @@ impl Snes {
         }
         self.mapper
             .fill_volatile_ram(battery, &mut |ram| power_on.fill(ram, &mut rng));
+        if power_on.randomises_registers() {
+            Self::randomise_power_on_video_registers(&mut self.ppu, &mut rng);
+        }
+    }
+
+    /// Randomise the layer, window, colour-math, mosaic and OBJ registers
+    /// and the remaining latches, as ares `Background/Object/Window/DAC/
+    /// Mosaic::power()` and `PPU::power` do (`ppu.cpp:127-132`). Mesen2's
+    /// `RandomizeState` covers the same fields; where they differ, ares wins.
+    ///
+    /// Drawn AFTER the cartridge RAM so a seed still yields every byte and
+    /// register it did before these existed. INIDISP stays forced blank at
+    /// brightness 0, BGMODE's mode and BG3-priority bits stay 0 (ares sets
+    /// them explicitly; Mesen2 randomises them): the picture is not drawn
+    /// before the program runs, and a ROM that forgets to initialise a
+    /// register below finds a value that is not the zero of the default.
+    fn randomise_power_on_video_registers(ppu: &mut Ppu, rng: &mut PowerOnRng) {
+        // Latches: VRAM read buffer, OAM data, CGRAM low byte, the two BG
+        // scroll latches (PPU2's is 3 bits) and the Mode-7 latch.
+        ppu.vram.set_prefetch(rng.next_u16());
+        ppu.oam.set_latch(rng.next_u8());
+        ppu.cgram.set_latch(rng.next_u8());
+        let (ofs1, ofs2) = (rng.next_u8(), rng.next_u8());
+        ppu.set_bgofs_latches(ofs1, ofs2);
+        ppu.m7_latch = rng.next_u8();
+
+        // $2101 OBSEL, $2105 BGMODE tile sizes (bits 4-7), $2106 MOSAIC
+        // (the vertical counter starts idle).
+        ppu.obsel = rng.next_u8();
+        ppu.bgmode = rng.next_u8() & 0xF0;
+        ppu.mosaic = rng.next_u8();
+        ppu.mosaic_vcounter = 0;
+
+        // $2107-$210C: tilemap base + size, character bases.
+        for bg in 0..4 {
+            ppu.write(luna_ppu::register::BG1SC + bg, rng.next_u8());
+        }
+        ppu.write(luna_ppu::register::BG12NBA, rng.next_u8());
+        ppu.write(luna_ppu::register::BG34NBA, rng.next_u8());
+
+        // BG scrolls (10 bits) and the Mode-7 scrolls (13 bits signed).
+        for bg in &mut ppu.bg {
+            bg.h_scroll = rng.next_u16() & 0x03FF;
+            bg.v_scroll = rng.next_u16() & 0x03FF;
+        }
+        ppu.m7_hofs = ((rng.next_u16() as i16) << 3) >> 3;
+        ppu.m7_vofs = ((rng.next_u16() as i16) << 3) >> 3;
+
+        // $2123-$212F: window selects, positions, logic, layer masks.
+        ppu.w12sel = rng.next_u8();
+        ppu.w34sel = rng.next_u8();
+        ppu.wobjsel = rng.next_u8();
+        ppu.wh0 = rng.next_u8();
+        ppu.wh1 = rng.next_u8();
+        ppu.wh2 = rng.next_u8();
+        ppu.wh3 = rng.next_u8();
+        ppu.wbglog = rng.next_u8();
+        ppu.wobjlog = rng.next_u8() & 0x0F;
+        ppu.tm = rng.next_u8() & 0x1F;
+        ppu.ts = rng.next_u8() & 0x1F;
+        ppu.tmw = rng.next_u8() & 0x1F;
+        ppu.tsw = rng.next_u8() & 0x1F;
+
+        // $2130-$2132: colour math and the fixed colour.
+        ppu.cgwsel = rng.next_u8() & 0xF3;
+        ppu.cgadsub = rng.next_u8();
+        ppu.coldata_r = rng.next_u8() & 0x1F;
+        ppu.coldata_g = rng.next_u8() & 0x1F;
+        ppu.coldata_b = rng.next_u8() & 0x1F;
     }
 
     /// Randomise the registers and latches that come up undefined on
@@ -2051,7 +2120,8 @@ impl Snes {
     /// Debug poke: write `data` to WRAM (`$7E-$7F` or the `$00-3F`/`$80-BF`
     /// low-RAM mirror) directly, bypassing the bus. For injecting a test
     /// state without a full save-state. Addresses outside WRAM are ignored
-    /// (poking ROM/registers is meaningless / unsafe). Returns bytes written.
+    /// (poking ROM/registers is meaningless / unsafe). Returns the bytes
+    /// actually written, which is less than `data.len()` when some were ignored.
     pub fn dbg_poke_bytes(&mut self, bank: u8, offset: u16, data: &[u8]) -> usize {
         let mut written = 0;
         for (i, &b) in data.iter().enumerate() {
@@ -2059,11 +2129,7 @@ impl Snes {
             // $7E:FFFF used to land at $7E:FFFF and $7E:0000, clobbering the
             // direct page instead of writing $7F:0000.
             let (bank, off) = next_debug_addr(bank, offset, i);
-            let idx = if matches!(bank, 0x7E..=0x7F) {
-                (usize::from(bank - 0x7E) << 16) | usize::from(off)
-            } else if matches!(bank, 0x00..=0x3F | 0x80..=0xBF) && off < 0x2000 {
-                usize::from(off)
-            } else {
+            let Some(idx) = wram_poke_index(bank, off) else {
                 continue;
             };
             self.wram[idx] = b;
@@ -2079,6 +2145,20 @@ impl Snes {
 /// millions of events per second. Past the cap events are dropped;
 /// `take_*` empties the buffer and logging resumes.
 pub const DEBUG_LOG_MAX_EVENTS: usize = 1 << 20;
+
+/// The WRAM index a debug poke at `bank:offset` writes: `$7E-$7F`, or the
+/// low-RAM mirror (`$0000-$1FFF` of banks `$00-$3F` / `$80-$BF`). `None`
+/// for every other address, which a poke does not write.
+#[must_use]
+pub const fn wram_poke_index(bank: u8, offset: u16) -> Option<usize> {
+    if matches!(bank, 0x7E..=0x7F) {
+        Some(((bank - 0x7E) as usize) << 16 | offset as usize)
+    } else if matches!(bank, 0x00..=0x3F | 0x80..=0xBF) && offset < 0x2000 {
+        Some(offset as usize)
+    } else {
+        None
+    }
+}
 
 /// `bank:offset` advanced by `i` bytes through the flat 24-bit address
 /// space (it wraps at `$FF:FFFF`, as the bus does). Debug peeks and pokes

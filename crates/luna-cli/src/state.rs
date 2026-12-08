@@ -228,6 +228,16 @@ impl PokeAt {
                             .map_err(|e| format!("--poke `{p}`: {e}"))?;
                         let bytes = crate::parsers::parse_hex_bytes(hex)
                             .map_err(|e| format!("--poke `{p}`: {e}"))?;
+                        for i in 0..bytes.len() as u32 {
+                            let a = at.wrapping_add(i) & 0x00FF_FFFF;
+                            if luna_api::wram_poke_index((a >> 16) as u8, a as u16).is_none() {
+                                return Err(format!(
+                                    "--poke `{p}`: ${a:06X} is not WRAM; a poke writes only \
+                                     $7E/$7F or the low-RAM mirror ($0000-$1FFF of banks \
+                                     $00-$3F/$80-$BF)"
+                                ));
+                            }
+                        }
                         Ok((at, bytes))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
@@ -288,15 +298,17 @@ impl PokeAt {
             }
             return;
         }
+        let mut written = 0;
         for (at, bytes) in &self.writes {
-            if let Err(e) = em.poke_memory((at >> 16) as u8, *at as u16, bytes) {
-                eprintln!("error: --poke at ${at:06X}: {e}");
+            match em.poke_memory((at >> 16) as u8, *at as u16, bytes) {
+                Ok(n) => written += n,
+                Err(e) => eprintln!("error: --poke at ${at:06X}: {e}"),
             }
         }
         self.applied = true;
         eprintln!(
             "poked {} value(s) at {} hit {} — frame {}, line {}",
-            self.writes.len(),
+            written,
             self.spec,
             self.hit,
             em.frame_count().unwrap_or(0),
