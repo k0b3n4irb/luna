@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "luna-api"
-version = "1.45.0"
+version = "1.45.1"
 dependencies = [
  "bincode",
  "dirs",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "luna-apu"
-version = "1.45.0"
+version = "1.45.1"
 dependencies = [
  "luna-bus",
  "luna-cpu-spc700",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "luna-bus"
-version = "1.45.0"
+version = "1.45.1"
 dependencies = [
  "bincode",
  "serde",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "luna-cartridge"
-version = "1.45.0"
+version = "1.45.1"
 dependencies = [
  "luna-bus",
  "serde",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "luna-core"
-version = "1.45.0"
+version = "1.45.1"
 dependencies = [
  "bincode",
  "luna-apu",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "luna-cpu-65c816"
-version = "1.45.0"
+version = "1.45.1"
 dependencies = [
  "luna-bus",
  "serde",
@@ -330,14 +330,14 @@ dependencies = [
 
 [[package]]
 name = "luna-cpu-spc700"
-version = "1.45.0"
+version = "1.45.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "luna-cpu-upd96050"
-version = "1.45.0"
+version = "1.45.1"
 dependencies = [
  "bincode",
  "serde",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "luna-ppu"
-version = "1.45.0"
+version = "1.45.1"
 dependencies = [
  "serde",
  "serde_bytes",
