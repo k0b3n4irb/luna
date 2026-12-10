@@ -25,6 +25,7 @@ mod profile;
 mod profile_frames;
 mod race_sweep;
 mod record;
+mod render_plan;
 mod rom;
 mod run;
 mod state;
@@ -340,6 +341,13 @@ enum Command {
             ]
         )]
         no_render: bool,
+        /// Compose the picture on every frame, as before. By default a run
+        /// bounded by `--until-frame` composes it only on the frames an
+        /// output reads (the last one, the `--screenshot-frames` ones): the
+        /// machine, the report and the pictures are the same, the run is
+        /// faster. Ignored with `--no-render`.
+        #[arg(long = "render-all", conflicts_with = "no_render")]
+        render_all: bool,
         /// Write each layer of the last frame alone into this directory:
         /// `bg1.png` … `bg4.png`, `obj.png`, transparent where the layer
         /// shows nothing. Each is composed with the picture, line by line,
@@ -2093,6 +2101,7 @@ fn main() -> ExitCode {
             call_stack,
             native_res,
             no_render,
+            render_all,
             layer_shots,
             layers,
             trace_log,
@@ -2184,6 +2193,7 @@ fn main() -> ExitCode {
                 call_stack,
                 native_res,
                 no_render,
+                render_all,
                 power_on.as_deref(),
                 until_pc.as_deref(),
                 hit,

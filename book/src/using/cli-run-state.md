@@ -162,6 +162,7 @@ and is the hub for every headless diagnostic.
 | `--power-on <S>` | `zero` | What RAM holds before the ROM boots: `zero`, `ones`, `random` (seed derived and printed) or `random=<seed>`. See *Power-on memory state* above. |
 | `--native-res` | off | As in `run` — native 512×448 output for `--screenshot` and `--print-fbhash`. |
 | `--no-render` | off | Leave the picture uncomputed: the same machine state in about half the time. Refused with `--screenshot`, `--screenshot-frames`, `--print-fbhash` and `--native-res`. See [A run that never looks at the screen](#a-run-that-never-looks-at-the-screen---no-render). |
+| `--render-all` | off | Compose the picture on every frame, as before. By default a run bounded by `--until-frame` composes it only on the frames an output reads: same machine, same pictures, same report, less time. See [A run composes only the pictures it reads](#a-run-composes-only-the-pictures-it-reads---render-all). Refused with `--no-render`. |
 | `--sym <PATH>` | auto-detect `<rom>.sym` | Load a WLA-DX symbol file (annotated disasm, named addresses). |
 | `--dsp1-rom <PATH>` | — | Install `dsp1b.rom` firmware then load (Mario Kart, Pilotwings). Persists. The file must be exactly 8192 bytes or it is refused with the reason, leaving any working install untouched — a firmware dump cannot be re-downloaded, and an empty or truncated one that installed "successfully" would leave every DSP-1 game running with an inert chip and no error. A dump that is present but unusable is reported as missing. |
 | `--load-state <PATH>` | — | Load a `.luna` save-state right after ROM load, before warm-up (resume a GUI-captured scene). |
@@ -371,6 +372,31 @@ report says so with `"ppu": { "rendering": false, … }`, its only
 difference. What reads the screen is refused on the command line
 (`--screenshot`, `--screenshot-frames`, `--print-fbhash`,
 `--native-res`), exit 2, rather than answered with a black frame.
+
+### A run composes only the pictures it reads (`--render-all`)
+
+Composing the pixels of each scanline is more than half of what luna
+does in a run, and `--until-frame 3000 --screenshot a.png` reads one
+picture out of 3000. So a run bounded by `--until-frame F` composes the
+picture only on the frames an output reads: the last one (`--screenshot`,
+`--layer-shots`, `--print-fbhash`, `--native-res`) and the frames of
+`--screenshot-frames`, switched on and off at frame boundaries only, so
+the frame that ends on a read frame is composed whole. The machine
+never sees the difference (cycles, registers, memory, audio), and the
+`--out` JSON, the PNGs and the hashes are byte for byte those of a run
+that composed every frame; the JSON has no field derived from the picture
+(`ppu.rendering` is `true` at the end).
+
+A run whose read frame is not known in advance keeps every frame
+composed: a bound in instructions (`-n`, no `--until-frame`),
+`--until-pc` and `--then-frames`, `--input-at`. `--render-all` restores
+that everywhere, to check a doubt or to compare, and `--no-render` keeps
+its meaning (no picture at all):
+
+```bash
+luna state game.sfc --until-frame 3000 --screenshot final.png --out s.json
+luna state game.sfc --until-frame 3000 --screenshot final.png --out s.json --render-all
+```
 
 ### A frame boundary is one picture behind the memory
 

@@ -69,6 +69,7 @@ use std::process::ExitCode;
 use serde::Deserialize;
 
 use crate::parsers::add_pad_events;
+use crate::render_plan::RenderPlan;
 use crate::rom::load_rom_into;
 
 /// Instruction budget granted per frame of `frames` bound (matches the
@@ -273,58 +274,6 @@ struct Checkpoint {
     /// wherever in the frame that was, so the hash follows the game's
     /// state and not the frame its computing time lands it on.
     fbhash: Option<String>,
-}
-
-/// Which frames of a run have their picture composed.
-///
-/// A manifest reads the picture at a few frames only (a checkpoint's
-/// `fbhash`, the final `asserts.fbhash`, the report's `fbhash`, the
-/// `screenshot`): composing it on the others is over half the work of a
-/// run and nothing the program can see changes (`Emulator::set_rendering`).
-#[derive(Debug, PartialEq, Eq)]
-enum RenderPlan {
-    /// Leave the rendering switch where the manifest put it: composed on
-    /// every frame, or on none with `render = false`.
-    AsIs,
-    /// Compose the frames that END at these frame counts (the frame played
-    /// from `F - 1` to `F` is the picture read at `F`), nothing else, and
-    /// everything from the last of them on.
-    Frames(std::collections::BTreeSet<u64>),
-}
-
-impl RenderPlan {
-    /// Whether the frame that begins at frame count `count` is composed.
-    /// Only ever applied at a frame boundary, never mid-frame.
-    fn render_next(&self, count: u64) -> bool {
-        match self {
-            Self::AsIs => true,
-            Self::Frames(set) => {
-                set.contains(&(count + 1)) || set.last().is_none_or(|&last| count >= last)
-            }
-        }
-    }
-
-    /// Put the emulator's switch where the frame about to begin needs it.
-    /// Call at a frame boundary only; `AsIs` touches nothing.
-    fn sync(&self, em: &mut luna_api::Emulator) {
-        if matches!(self, Self::Frames(_)) {
-            let _ = em.set_rendering(self.render_next(em.frame_count().unwrap_or(0)));
-        }
-    }
-
-    /// The legs a run to `target` from boundary `cur` is cut into: the
-    /// next frame to stop at, and whether to compose the frames up to it.
-    fn leg(&self, cur: u64, target: u64) -> Option<(u64, bool)> {
-        match self {
-            Self::AsIs => None,
-            Self::Frames(_) if self.render_next(cur) => Some(((cur + 1).min(target), true)),
-            Self::Frames(set) => {
-                // Off until the frame before the next one that is read.
-                let next = set.range(cur + 2..).next().map_or(target, |&n| n - 1);
-                Some((next.min(target), false))
-            }
-        }
-    }
 }
 
 /// The frames whose picture a manifest reads, or `AsIs` when that cannot be

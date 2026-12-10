@@ -17,6 +17,7 @@ use crate::parsers::{
     parse_addr_range, parse_assert_spec, parse_assert_spec_no_bank, parse_assert_spec_sym,
     parse_hex_u8, parse_peek_spec, parse_peek_spec_sym,
 };
+use crate::render_plan::{RenderPlan, state_plan};
 use crate::rom::load_rom_into;
 
 /// One `--peek` result mirrored into the `--out` JSON (issue #175), so a
@@ -842,6 +843,7 @@ pub(crate) fn run_state(
     call_stack: bool,
     native_res: bool,
     no_render: bool,
+    render_all: bool,
     power_on: Option<&str>,
     until_pc: Option<&str>,
     hit: u64,
@@ -1222,6 +1224,34 @@ pub(crate) fn run_state(
             return ExitCode::from(2);
         }
     };
+    // Compose the picture only on the frames an output reads (the last
+    // frame, the `--screenshot-frames` ones): the others are over half the
+    // work of a run and change nothing the program can see.
+    let ranges = shots.as_ref().map(|s| s.ranges.clone()).unwrap_or_default();
+    let mut plan = state_plan(
+        until_frame,
+        until_pc.is_some() || input_at.is_some() || then_frames.is_some(),
+        render_all || no_render,
+        &ranges,
+    );
+    if watch.is_none()
+        && let (RenderPlan::Frames(_), Some(last)) = (&plan, until_frame)
+    {
+        // The input pre-roll runs whole, in the API, up to the last event's
+        // frame: it cannot be cut at the read frame. An event on that frame
+        // itself leaves nothing to skip.
+        let preroll_end = script
+            .events()
+            .iter()
+            .map(|e| e.0)
+            .filter(|&f| f <= last)
+            .max()
+            .unwrap_or(0);
+        if preroll_end >= last {
+            plan = RenderPlan::AsIs;
+        }
+    }
+    plan.sync(&mut em);
     let ran = if watch.is_some() {
         Ok(0)
     } else if audio_out.is_some() {
@@ -1274,9 +1304,12 @@ pub(crate) fn run_state(
                 if let Some(writers) = writers.as_mut() {
                     let _ = em.collect_vram_writes(writers);
                 }
-                shots.as_mut().is_some_and(|shots| shots.on_frame(em))
+                let stop = shots.as_mut().is_some_and(|shots| shots.on_frame(em));
+                plan.sync(em);
+                stop
             }
         });
+        plan.finish(&mut em);
         if defer_render {
             em.set_rendering(true).expect("rom just loaded");
         }
@@ -1409,6 +1442,7 @@ pub(crate) fn run_state(
         // RFE-5: run to a specific PPU frame instead of the `-n` instruction
         // count, draining audio along the way so `--audio-out` still works.
         while em.state().scheduler.frame_count < target_frame {
+            plan.sync(&mut em);
             if em
                 .step_until_frame(luna_api::FRAME_STEP_BUDGET)
                 .unwrap_or(0)
@@ -1422,6 +1456,7 @@ pub(crate) fn run_state(
                 audio_accum.append(&mut chunk);
             }
         }
+        plan.finish(&mut em);
     } else if audio_out.is_some() {
         if let Err(e) = step_keeping_audio(&mut em, remaining, true, &mut audio_accum) {
             eprintln!("step warning: {e}");
