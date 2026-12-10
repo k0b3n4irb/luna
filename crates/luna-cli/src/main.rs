@@ -209,6 +209,13 @@ enum Command {
         /// ordering between manifests.
         #[arg(long, default_value_t = 1)]
         jobs: usize,
+        /// Compose the picture on every frame, as before. By default a
+        /// manifest has it composed only on the frames it reads (a
+        /// checkpoint's `fbhash`, the final frame): the machine and the
+        /// report are the same, the run is faster. Ignored with
+        /// `render = false`, which keeps its meaning.
+        #[arg(long = "render-all")]
+        render_all: bool,
     },
     /// Serve the Luna MCP server on stdio.
     ///
@@ -1975,12 +1982,14 @@ fn main() -> ExitCode {
             only,
             report,
             jobs,
+            render_all,
         } => test_cmd::run_tests(
             &paths,
             update,
             only.as_deref(),
             report.as_deref() == Some("json"),
             jobs,
+            render_all,
         ),
         Command::Mcp {
             rom,

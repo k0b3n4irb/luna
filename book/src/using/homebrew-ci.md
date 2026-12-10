@@ -13,7 +13,7 @@ surface the GUI and MCP use, with the CLI's exit-code contract:
 | `2` | Manifest / usage error (bad TOML, missing ROM, no manifests found). |
 
 ```
-luna test [PATHS...] [--update] [--only SUBSTR] [--report json] [--jobs N]
+luna test [PATHS...] [--update] [--only SUBSTR] [--report json] [--jobs N] [--render-all]
 ```
 
 `PATHS` are manifest files, or directories scanned recursively for
@@ -32,6 +32,25 @@ luna test --jobs 0 tests/
 Only stderr (symbol-loading notes, warnings) interleaves across manifests.
 A malformed manifest still exits 2 with its error, but in parallel the
 other manifests have already run by then.
+
+**The picture is composed only where it is read.** A manifest looks at the
+screen on a few frames: a checkpoint's `fbhash`, the final frame (its hash
+is in the report, and `asserts.fbhash` and `screenshot` read it). Composing
+the picture on every other frame is over half the work of a run and changes
+nothing the program can see, so `luna test` turns it off between the frames
+that are read and back on for the frame that ends on each one, always at a
+frame boundary. The `PASS` / `FAIL` lines, the failure messages, the
+measured hashes and `--report json` are the same as with every frame
+composed; only the time differs (the more frames before the first
+picture, the larger the gain). A manifest whose picture is read at a frame
+found by the run itself (a `[[checkpoint]]` with `at_symbol` and `fbhash`),
+bounded by `steps`, or reading the picture before any frame has run keeps
+every frame composed. **`--render-all`** restores that everywhere (to check
+a doubt, or to compare), and `render = false` keeps its own meaning:
+
+```bash
+luna test --render-all tests/
+```
 
 **A power-cycle pair keeps its order.** A manifest whose `srm_in` is another
 one's `srm_out` (or two that write the same `srm_out`) runs after it, in

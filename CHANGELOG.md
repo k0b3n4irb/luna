@@ -7,6 +7,9 @@ fast-forwarded to (binaries attached by CI). Format inspired by
 
 ## [Unreleased]
 
+- perf(test): `luna test` composes the picture only on the frames a manifest reads (a `at_frame` checkpoint's `fbhash`, the final frame), off between them and back on for the frame that ends on each, at frame boundaries only; the report, the failure lines and the measured hashes are unchanged. A manifest with an `at_symbol` checkpoint carrying an `fbhash`, a `steps` bound, or a picture read at frame 0 keeps every frame composed.
+- feat(test): `luna test --render-all` composes the picture on every frame, as before.
+
 ## [1.45.1] — 2026-12-09
 
 Hotfix of v1.45.0. `luna profile` named no routine a program links to run from RAM: every PC in RAM

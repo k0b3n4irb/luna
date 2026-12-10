@@ -275,6 +275,85 @@ struct Checkpoint {
     fbhash: Option<String>,
 }
 
+/// Which frames of a run have their picture composed.
+///
+/// A manifest reads the picture at a few frames only (a checkpoint's
+/// `fbhash`, the final `asserts.fbhash`, the report's `fbhash`, the
+/// `screenshot`): composing it on the others is over half the work of a
+/// run and nothing the program can see changes (`Emulator::set_rendering`).
+#[derive(Debug, PartialEq, Eq)]
+enum RenderPlan {
+    /// Leave the rendering switch where the manifest put it: composed on
+    /// every frame, or on none with `render = false`.
+    AsIs,
+    /// Compose the frames that END at these frame counts (the frame played
+    /// from `F - 1` to `F` is the picture read at `F`), nothing else, and
+    /// everything from the last of them on.
+    Frames(std::collections::BTreeSet<u64>),
+}
+
+impl RenderPlan {
+    /// Whether the frame that begins at frame count `count` is composed.
+    /// Only ever applied at a frame boundary, never mid-frame.
+    fn render_next(&self, count: u64) -> bool {
+        match self {
+            Self::AsIs => true,
+            Self::Frames(set) => {
+                set.contains(&(count + 1)) || set.last().is_none_or(|&last| count >= last)
+            }
+        }
+    }
+
+    /// Put the emulator's switch where the frame about to begin needs it.
+    /// Call at a frame boundary only; `AsIs` touches nothing.
+    fn sync(&self, em: &mut luna_api::Emulator) {
+        if matches!(self, Self::Frames(_)) {
+            let _ = em.set_rendering(self.render_next(em.frame_count().unwrap_or(0)));
+        }
+    }
+
+    /// The legs a run to `target` from boundary `cur` is cut into: the
+    /// next frame to stop at, and whether to compose the frames up to it.
+    fn leg(&self, cur: u64, target: u64) -> Option<(u64, bool)> {
+        match self {
+            Self::AsIs => None,
+            Self::Frames(_) if self.render_next(cur) => Some(((cur + 1).min(target), true)),
+            Self::Frames(set) => {
+                // Off until the frame before the next one that is read.
+                let next = set.range(cur + 2..).next().map_or(target, |&n| n - 1);
+                Some((next.min(target), false))
+            }
+        }
+    }
+}
+
+/// The frames whose picture a manifest reads, or `AsIs` when that cannot be
+/// told in advance (a picture read at a frame found by the run itself, a
+/// run bounded in instructions, a picture read before any frame has run)
+/// or when the manifest turned the picture off itself. The frame `final_frame`
+/// is always in the set: the report carries its hash, and `screenshot` and
+/// `asserts.fbhash` read it. When in doubt, compose.
+fn picture_plan(m: &Manifest, final_frame: u64) -> RenderPlan {
+    if m.render == Some(false)
+        || m.steps.is_some()
+        || final_frame == 0
+        || m.checkpoint
+            .iter()
+            .any(|c| c.fbhash.is_some() && (c.at_symbol.is_some() || c.at_frame == Some(0)))
+    {
+        return RenderPlan::AsIs;
+    }
+    let mut set: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    set.insert(final_frame);
+    set.extend(
+        m.checkpoint
+            .iter()
+            .filter(|c| c.fbhash.is_some())
+            .filter_map(|c| c.at_frame),
+    );
+    RenderPlan::Frames(set)
+}
+
 /// The frame hash a `[[checkpoint]]` asks for: read at once at a frame,
 /// or when frame `due` begins after an arrival on a routine.
 struct CheckpointHash {
@@ -628,6 +707,7 @@ pub(crate) fn run_tests(
     only: Option<&str>,
     report_json: bool,
     jobs: usize,
+    render_all: bool,
 ) -> ExitCode {
     // Collect manifests: explicit files verbatim, directories scanned
     // recursively for `*.toml`.
@@ -663,7 +743,7 @@ pub(crate) fn run_tests(
     }
 
     let mut outcomes: Vec<TestOutcome> = Vec::new();
-    for (path, result) in manifests.iter().zip(run_all(&manifests, jobs)) {
+    for (path, result) in manifests.iter().zip(run_all(&manifests, jobs, render_all)) {
         match result {
             Ok(outcome) => outcomes.push(outcome),
             Err(e) => {
@@ -793,7 +873,11 @@ pub(crate) fn run_tests(
 /// `srm_in`, or two write the same `srm_out`) form a group that runs
 /// serially in manifest order, as a serial run would; groups run in
 /// parallel with each other.
-fn run_all(manifests: &[PathBuf], jobs: usize) -> Vec<Result<TestOutcome, String>> {
+fn run_all(
+    manifests: &[PathBuf],
+    jobs: usize,
+    render_all: bool,
+) -> Vec<Result<TestOutcome, String>> {
     let jobs = match jobs {
         0 => std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
         n => n,
@@ -803,7 +887,7 @@ fn run_all(manifests: &[PathBuf], jobs: usize) -> Vec<Result<TestOutcome, String
     if jobs == 1 {
         let mut out = Vec::with_capacity(manifests.len());
         for path in manifests {
-            let result = run_one(path);
+            let result = run_one(path, render_all);
             let stop = result.is_err();
             out.push(result);
             if stop {
@@ -825,7 +909,7 @@ fn run_all(manifests: &[PathBuf], jobs: usize) -> Vec<Result<TestOutcome, String
                     let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(group) = groups.get(g) else { break };
                     for &i in group {
-                        let result = run_one(&manifests[i]);
+                        let result = run_one(&manifests[i], render_all);
                         if let Ok(mut slot) = slots[i].lock() {
                             *slot = Some(result);
                         }
@@ -989,7 +1073,7 @@ impl Pooled {
 
 /// Run one manifest. `Err` = manifest/setup problem (exit 2 at the top
 /// level); assert failures land in the returned outcome.
-fn run_one(path: &Path) -> Result<TestOutcome, String> {
+fn run_one(path: &Path, render_all: bool) -> Result<TestOutcome, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("reading manifest: {e}"))?;
     let m: Manifest = toml::from_str(&text).map_err(|e| parse_error(&e))?;
     // Checked here rather than left to the ROM loader, whose message names
@@ -1322,6 +1406,12 @@ fn run_one(path: &Path) -> Result<TestOutcome, String> {
         Some(Bound::Frames(f)) => f.max(last_cp_frame),
         _ => last_cp_frame,
     };
+    let plan = if render_all {
+        RenderPlan::AsIs
+    } else {
+        picture_plan(&m, final_frame)
+    };
+    plan.sync(&mut em);
     let total_budget = match bound {
         Some(Bound::Steps(s)) => s,
         _ => final_frame.saturating_mul(FRAME_BUDGET),
@@ -1351,14 +1441,31 @@ fn run_one(path: &Path) -> Result<TestOutcome, String> {
                    pooled: &mut Pooled|
      -> Result<(), String> {
         if !pooled.per_frame() {
-            *spent += em.step_to_frame_bounded(frame, total_budget.saturating_sub(*spent));
-            return Ok(());
+            // Cut the run into legs that start on a frame boundary, so the
+            // picture is composed only on the frames that are read.
+            loop {
+                let cur = em.frame_count().map_err(|e| e.to_string())?;
+                let (to, on) = plan.leg(cur, frame).unwrap_or((frame, true));
+                if matches!(plan, RenderPlan::Frames(_)) && cur < frame {
+                    em.set_rendering(on).map_err(|e| e.to_string())?;
+                }
+                let before = *spent;
+                *spent += em.step_to_frame_bounded(to, total_budget.saturating_sub(*spent));
+                let now = em.frame_count().map_err(|e| e.to_string())?;
+                if now >= frame || *spent == before {
+                    return Ok(());
+                }
+            }
         }
         loop {
             let cur = em.state().scheduler.frame_count;
             pooled.drain(em)?;
             if cur >= frame || total_budget.saturating_sub(*spent) == 0 {
                 return Ok(());
+            }
+            if matches!(plan, RenderPlan::Frames(_)) {
+                em.set_rendering(plan.render_next(cur))
+                    .map_err(|e| e.to_string())?;
             }
             let stepped = em.step_to_frame_bounded(cur + 1, total_budget.saturating_sub(*spent));
             *spent += stepped;
@@ -1400,6 +1507,7 @@ fn run_one(path: &Path) -> Result<TestOutcome, String> {
                 &mut script,
                 &mut pooled,
                 &mut watch,
+                &plan,
                 final_frame,
                 Some((pc, hit, i)),
             )?;
@@ -1443,7 +1551,15 @@ fn run_one(path: &Path) -> Result<TestOutcome, String> {
             }
         } else {
             let frame = cp.at_frame.unwrap_or(0);
-            drive_watching(&mut em, &mut script, &mut pooled, &mut watch, frame, None)?;
+            drive_watching(
+                &mut em,
+                &mut script,
+                &mut pooled,
+                &mut watch,
+                &plan,
+                frame,
+                None,
+            )?;
             let now = em.frame_count().map_err(|e| e.to_string())?;
             if now > frame {
                 failures.push(format!(
@@ -1508,6 +1624,12 @@ fn run_one(path: &Path) -> Result<TestOutcome, String> {
         }
         // This checkpoint becomes the next one's baseline.
         snapshot_deltas(&mut em, &m.checkpoint, i + 1, &mut delta_prev);
+        // Its picture is read: back to the plan, on the frame boundary it
+        // stopped on (an `at_symbol` checkpoint stopped mid-frame, and the
+        // switch already stands as the last boundary left it).
+        if cp.at_frame.is_some() {
+            plan.sync(&mut em);
+        }
     }
     match bound {
         Some(Bound::Frames(_)) if by_symbol => {
@@ -1516,6 +1638,7 @@ fn run_one(path: &Path) -> Result<TestOutcome, String> {
                 &mut script,
                 &mut pooled,
                 &mut watch,
+                &plan,
                 final_frame,
                 None,
             )?;
@@ -1878,6 +2001,7 @@ fn drive_watching(
     script: &mut luna_api::InputScript,
     pooled: &mut Pooled,
     watch: &mut SymbolWatch,
+    plan: &RenderPlan,
     to_frame: u64,
     stop: Option<(usize, u64, usize)>,
 ) -> Result<bool, String> {
@@ -1974,6 +2098,12 @@ fn drive_watching(
                 luna_api::WatchEvent::Frame => {
                     for h in &mut watch.hashes {
                         h.measure(em);
+                    }
+                    // A frame boundary: the next frame's picture is composed
+                    // only if it is read. Not on arrival at `to_frame`: the
+                    // caller reads that picture first and then syncs.
+                    if em.frame_count().is_ok_and(|c| c < to_frame) {
+                        plan.sync(em);
                     }
                     if pooled.per_frame()
                         && let Err(e) = pooled.drain(em)
@@ -2692,7 +2822,7 @@ fn relaid_hex(old: &str, bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_ports;
+    use super::{Manifest, RenderPlan, TestOutcome, picture_plan, resolve_ports, run_one};
     use luna_api::PortDevice::{Mouse, None as Unplugged, Pad, SuperScope};
 
     fn mismatch(key: &str, actual: &[u8]) -> super::BlockMismatch {
@@ -2870,6 +3000,185 @@ mod tests {
         assert_eq!(value_width(None, 2, None), 2);
     }
 
+    fn plan_of(body: &str) -> RenderPlan {
+        let m: Manifest = toml::from_str(&format!("rom = \"x.sfc\"\n{body}")).unwrap();
+        let last = m
+            .checkpoint
+            .iter()
+            .filter_map(|c| c.at_frame)
+            .chain(m.frames)
+            .max()
+            .unwrap_or(0);
+        picture_plan(&m, last)
+    }
+
+    fn frames(of: &[u64]) -> RenderPlan {
+        RenderPlan::Frames(of.iter().copied().collect())
+    }
+
+    /// The decision, on its edges: which frames are composed.
+    #[test]
+    fn the_plan_names_the_frames_whose_picture_is_read() {
+        // Only the final frame: the report carries its hash.
+        assert_eq!(plan_of("frames = 100\n"), frames(&[100]));
+        assert_eq!(
+            plan_of("frames = 100\n[[checkpoint]]\nat_frame = 10\nfbhash = \"00\"\n"),
+            frames(&[10, 100])
+        );
+        // A checkpoint without a picture adds nothing.
+        assert_eq!(
+            plan_of("frames = 100\n[[checkpoint]]\nat_frame = 10\n"),
+            frames(&[100])
+        );
+        // Consecutive checkpoints, and one on the final frame.
+        assert_eq!(
+            plan_of(
+                "frames = 31\n[[checkpoint]]\nat_frame = 30\nfbhash = \"00\"\n\
+                 [[checkpoint]]\nat_frame = 31\nfbhash = \"00\"\n"
+            ),
+            frames(&[30, 31])
+        );
+        // F = 1: the first frame itself.
+        assert_eq!(
+            plan_of("frames = 5\n[[checkpoint]]\nat_frame = 1\nfbhash = \"00\"\n"),
+            frames(&[1, 5])
+        );
+        // A screenshot reads the final frame, already in the set.
+        assert_eq!(
+            plan_of("frames = 9\nscreenshot = \"a.png\"\n"),
+            frames(&[9])
+        );
+        // The last checkpoint may extend the run past `frames`.
+        assert_eq!(
+            plan_of("frames = 2\n[[checkpoint]]\nat_frame = 7\n"),
+            frames(&[7])
+        );
+    }
+
+    #[test]
+    fn the_plan_composes_everywhere_when_the_frame_is_not_known_in_advance() {
+        // F = 0: the picture is read before any frame has run.
+        assert_eq!(
+            plan_of("frames = 5\n[[checkpoint]]\nat_frame = 0\nfbhash = \"00\"\n"),
+            RenderPlan::AsIs
+        );
+        // A picture at an arrival: the frame depends on the run.
+        assert_eq!(
+            plan_of("frames = 50\n[[checkpoint]]\nat_symbol = \"00:8000\"\nfbhash = \"00\"\n"),
+            RenderPlan::AsIs
+        );
+        // An arrival without a picture is fine.
+        assert_eq!(
+            plan_of("frames = 50\n[[checkpoint]]\nat_symbol = \"00:8000\"\n"),
+            frames(&[50])
+        );
+        // Bounded in instructions: no frame to name.
+        assert_eq!(plan_of("steps = 1000\n"), RenderPlan::AsIs);
+        // `render = false` keeps its meaning (the switch stays off).
+        assert_eq!(plan_of("frames = 5\nrender = false\n"), RenderPlan::AsIs);
+        // No frame at all.
+        assert_eq!(plan_of("frames = 0\n"), RenderPlan::AsIs);
+    }
+
+    #[test]
+    fn a_frame_is_composed_when_it_ends_on_a_read_picture() {
+        let plan = frames(&[10, 30, 31, 60]);
+        let on: Vec<u64> = (0..70).filter(|&c| plan.render_next(c)).collect();
+        // The frames played from 9, 29, 30, 59 — and, once past the last
+        // read, everything (nothing left to save, nothing to switch).
+        let mut want = vec![9, 29, 30, 59];
+        want.extend(60..70);
+        assert_eq!(on, want);
+        assert!(RenderPlan::AsIs.render_next(3));
+    }
+
+    #[test]
+    fn legs_stop_on_the_boundaries_where_the_switch_changes() {
+        let plan = frames(&[10, 30]);
+        // Off up to frame 9, then on for the frame 9 -> 10 that is read.
+        assert_eq!(plan.leg(0, 100), Some((9, false)));
+        assert_eq!(plan.leg(5, 100), Some((9, false)));
+        assert_eq!(plan.leg(9, 100), Some((10, true)));
+        assert_eq!(plan.leg(10, 100), Some((29, false)));
+        assert_eq!(plan.leg(29, 100), Some((30, true)));
+        // A target short of the next change ends the leg there.
+        assert_eq!(plan.leg(0, 4), Some((4, false)));
+        assert_eq!(RenderPlan::AsIs.leg(0, 4), None);
+    }
+
+    /// A `LoROM` that repaints backdrop colour 0 differently on every pass of
+    /// its loop, so each frame has its own picture.
+    fn painter_rom() -> Vec<u8> {
+        let mut rom = vec![0u8; 0x8000];
+        let code: [u8; 24] = [
+            0x18, 0xFB, 0xA9, 0x0F, 0x8D, 0x00, 0x21, // clc xce; lda #$0F; sta $2100
+            0xA9, 0x00, 0x8D, 0x21, 0x21, // lda #0; sta $2121
+            0xA5, 0x10, 0x8D, 0x22, 0x21, 0x8D, 0x22, 0x21, // lda $10; sta $2122 x2
+            0xE6, 0x10, 0x80, 0xEF, // inc $10; bra loop
+        ];
+        rom[..code.len()].copy_from_slice(&code);
+        rom[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        rom[0x7FC0..0x7FC0 + 21].copy_from_slice(b"LUNA RENDER PLAN    X");
+        rom[0x7FD5] = 0x20;
+        rom[0x7FD7] = 0x05;
+        let sum: u32 = rom
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !(0x7FDC..=0x7FDF).contains(i))
+            .map(|(_, b)| u32::from(*b))
+            .sum();
+        let checksum = (sum & 0xFFFF) as u16;
+        rom[0x7FDC..0x7FDE].copy_from_slice(&(!checksum).to_le_bytes());
+        rom[0x7FDE..0x7FE0].copy_from_slice(&checksum.to_le_bytes());
+        rom
+    }
+
+    /// Composing only the frames that are read changes nothing the report
+    /// shows: same failures (a wrong hash is wrong the same way), same
+    /// measured hashes, whether the run is frame-driven or watching.
+    #[test]
+    fn composing_only_the_read_frames_leaves_the_report_unchanged() {
+        let dir = std::env::temp_dir().join(format!("luna-render-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("p.sfc"), painter_rom()).unwrap();
+        let cps = "[[checkpoint]]\nat_frame = 2\nfbhash = \"0000000000000000\"\n\
+                   [[checkpoint]]\nat_frame = 3\nfbhash = \"0000000000000000\"\n\
+                   [[checkpoint]]\nat_frame = 6\nfbhash = \"0000000000000000\"\n";
+        let bodies = [
+            format!("rom = \"p.sfc\"\nframes = 8\n{cps}"),
+            format!("rom = \"p.sfc\"\nframes = 8\ninput = \"1:0x1000\"\n{cps}"),
+            // Watching: a poke keys the run on a routine.
+            format!(
+                "rom = \"p.sfc\"\nframes = 8\n[[poke]]\nat_symbol = \"00:8007\"\nhit = 3\n\
+                 [poke.values]\n\"00:0011\" = 5\n{cps}"
+            ),
+            // Watching, with an arrival checkpoint that carries no picture.
+            format!(
+                "rom = \"p.sfc\"\nframes = 8\n[[checkpoint]]\nat_symbol = \"00:8007\"\nhit = 3\n\
+                 {cps}"
+            ),
+        ];
+        for (i, body) in bodies.iter().enumerate() {
+            let path = dir.join(format!("m{i}.toml"));
+            std::fs::write(&path, body).unwrap();
+            let all = run_one(&path, true).unwrap();
+            let lean = run_one(&path, false).unwrap();
+            assert_eq!(lean.failures, all.failures, "manifest {i}");
+            assert_eq!(lean.fbhash, all.fbhash, "manifest {i}");
+            let got = |o: &TestOutcome| {
+                o.checkpoint_hashes
+                    .iter()
+                    .map(|h| h.got.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(got(&lean), got(&all), "manifest {i}");
+            assert!(all.fbhash.is_some(), "manifest {i}: a final picture");
+            // The pictures differ from frame to frame: the comparison bites.
+            assert_eq!(all.failures.len(), 3, "manifest {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `--jobs` must not change the report: results come back in manifest
     /// order however the workers finish. Serially, the first malformed
     /// manifest still stops the run.
@@ -2890,7 +3199,7 @@ mod tests {
                 p
             })
             .collect();
-        let parallel = super::run_all(&manifests, 3);
+        let parallel = super::run_all(&manifests, 3, false);
         assert_eq!(parallel.len(), 7);
         for (i, r) in parallel.iter().enumerate() {
             let e = r.as_ref().err().expect("every manifest fails");
@@ -2902,7 +3211,7 @@ mod tests {
             assert!(e.contains(expected), "manifest {i}: {e}");
         }
         assert_eq!(
-            super::run_all(&manifests, 1).len(),
+            super::run_all(&manifests, 1, false).len(),
             1,
             "serial stops at the first"
         );

@@ -1704,6 +1704,7 @@ per manifest, not by flags (`region`, `force_mapper`, `power_on`, `seed`).
 | `--only <SUBSTR>` | all | Only run manifests whose path contains the substring. |
 | `--report json` | — | Also print a machine-readable JSON report to stdout. |
 | `--jobs <N>` | `1` | Run up to N manifests at once (`0` = one per CPU); same lines, same order and same exit code as a serial run. |
+| `--render-all` | off | Compose the picture on every frame, as before. By default only the frames a manifest reads (a checkpoint's `fbhash`, the final frame) are composed: same report, less time. See [the picture is composed only where it is read](homebrew-ci.md). |
 
 The manifest format, the assert families and a GitHub Actions recipe are
 the subject of [Developing homebrew with luna](homebrew-ci.md).
