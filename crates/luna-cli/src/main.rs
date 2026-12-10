@@ -181,7 +181,10 @@ enum Command {
     /// Run manifest-driven homebrew tests: one TOML per
     /// test (rom, input, run bound, asserts), executed in-process
     /// through `luna-api`. Exit 0 = all pass, 1 = assert failures,
-    /// 2 = manifest/usage errors — the CI contract. The machine is set
+    /// 2 = manifest/usage errors (2 wins over 1) — the CI contract. A
+    /// manifest that errors is named (`ERROR <path>: ...`, and in the
+    /// `--report json` `errors` array) and stops the run early; the
+    /// manifests that ran are still reported. The machine is set
     /// per manifest, not by flags: `region = "pal"` (or `"ntsc"`) forces
     /// the video standard as `--force-region` does, `force_mapper` the
     /// mapper, `power_on` / `seed` the RAM the ROM boots on.

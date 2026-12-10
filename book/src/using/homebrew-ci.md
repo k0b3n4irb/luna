@@ -30,8 +30,25 @@ luna test --jobs 0 tests/
 ```
 
 Only stderr (symbol-loading notes, warnings) interleaves across manifests.
-A malformed manifest still exits 2 with its error, but in parallel the
-other manifests have already run by then.
+**A manifest that cannot run does not hide the others.** One that fails
+before its test starts (a missing key, a `[[poke]]` on a symbol the `.sym`
+does not have, a ROM that does not load) is reported as `ERROR <path>:
+<message>` on stderr, and every manifest that did run is reported as usual:
+its `PASS` / `FAIL` / `UPDATED` / `SKIP` line, the summary and the
+`--report json` document. The summary counts the errors (`, 1 errored`) and
+the manifests left unrun (`, 2 not run`); the JSON report carries
+`"errored"`, `"not_run"` and an `"errors"` array of `{"manifest", "error"}`
+(the `tests` array holds only the manifests that ran). The exit code is
+**2** whenever a manifest errored, even if another failed an assert (an
+error is the stronger condition: the suite was not fully judged). `--update`
+rewrites the manifests that ran and never an errored one.
+
+The first error also stops the run early, so a broken suite does not burn
+minutes: serially, the manifests after it are not started; with `--jobs`,
+no worker takes a new manifest (the ones already running finish). The
+manifests that finished by then are in the report, in manifest order,
+whatever `--jobs`; which ones had finished depends on timing, and the
+summary says how many were not run.
 
 **The picture is composed only where it is read.** A manifest looks at the
 screen on a few frames: a checkpoint's `fbhash`, the final frame (its hash

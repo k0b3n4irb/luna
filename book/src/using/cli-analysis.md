@@ -1694,7 +1694,7 @@ luna test [OPTIONS] [PATHS]...
 
 Runs one TOML manifest per test (ROM, input, run bound, asserts) in
 process, and exits `0` when every manifest passes, `1` on an assert
-failure, `2` on a manifest or usage error. `[PATHS]` are manifest files or
+failure, `2` on a manifest or usage error (`2` wins over `1`; a manifest that errors is named, the others are still reported, and the run stops early). `[PATHS]` are manifest files or
 directories scanned for `*.toml` (default `./tests`). The machine is set
 per manifest, not by flags (`region`, `force_mapper`, `power_on`, `seed`).
 

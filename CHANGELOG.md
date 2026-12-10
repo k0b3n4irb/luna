@@ -8,6 +8,7 @@ fast-forwarded to (binaries attached by CI). Format inspired by
 ## [Unreleased]
 
 - perf(test): `luna test` composes the picture only on the frames a manifest reads (a `at_frame` checkpoint's `fbhash`, the final frame), off between them and back on for the frame that ends on each, at frame boundaries only; the report, the failure lines and the measured hashes are unchanged. A manifest with an `at_symbol` checkpoint carrying an `fbhash`, a `steps` bound, or a picture read at frame 0 keeps every frame composed.
+- fix(test): a manifest that errors (a `[[poke]]` on an unknown symbol, a missing key) no longer hides the others: every outcome computed is reported (lines, summary, `--report json`), the error is named (`ERROR <path>: ...` on stderr and an `errors` array in the report, with `errored` and `not_run` counts, additive), and the exit code is 2 even if another manifest failed an assert. With `--jobs`, the first error stops the workers from taking new manifests, so a broken suite fails in seconds, not after the whole corpus; `--update` never rewrites an errored manifest.
 - feat(test): `luna test --render-all` composes the picture on every frame, as before.
 
 ## [1.45.1] — 2026-12-09

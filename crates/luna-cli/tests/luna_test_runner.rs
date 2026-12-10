@@ -1883,3 +1883,115 @@ fn state_peeks_vram_from_a_word_address() {
     assert_eq!(peek["bytes_hex"], "15340000", "{peek}");
     assert_eq!(peek["space"], "vram", "{peek}");
 }
+
+/// Three manifests in `dir`: `a_pass` passes, `b_fail` fails an assert (and
+/// carries a stale `fbhash` for `--update`), `c_err` pokes a symbol the
+/// ROM has none of: a manifest-level error.
+fn error_suite(dir: &Path) {
+    synthetic_rom(&dir.join("game.sfc"), &[]);
+    let head = "rom = \"game.sfc\"\nforce_mapper = \"lorom\"\nframes = 3\n";
+    std::fs::write(
+        dir.join("a_pass.toml"),
+        format!("{head}[asserts.values]\n\"7E:0000\" = 0\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("b_fail.toml"),
+        format!(
+            "{head}[asserts]\nfbhash = \"0000000000000000\"\n[asserts.values]\n\"7E:0000\" = 9\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("c_err.toml"),
+        format!("{head}[[poke]]\nat_symbol = \"00:8000\"\n[poke.values]\nNO_SUCH_SYMBOL = 1\n"),
+    )
+    .unwrap();
+}
+
+fn json_of(stdout: &str) -> serde_json::Value {
+    let start = stdout.find('{').expect("json report");
+    serde_json::from_str(&stdout[start..]).expect("valid json")
+}
+
+#[test]
+fn a_manifest_error_does_not_hide_the_other_results() {
+    for jobs in ["1", "4"] {
+        let dir = fresh_dir(&format!("err_keeps_{jobs}"));
+        error_suite(&dir);
+        let out = run(&[".", "--report", "json", "--jobs", jobs], &dir);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // 2 wins over the assert failure of b_fail.
+        assert_eq!(out.status.code(), Some(2), "jobs {jobs}: {stdout}{stderr}");
+        assert!(stdout.contains("PASS a_pass"), "jobs {jobs}: {stdout}");
+        assert!(stdout.contains("FAIL b_fail"), "jobs {jobs}: {stdout}");
+        assert!(
+            stderr.contains("c_err.toml") && stderr.contains("NO_SUCH_SYMBOL"),
+            "jobs {jobs}: {stderr}"
+        );
+        let report = json_of(&stdout);
+        assert_eq!(report["passed"], 1);
+        assert_eq!(report["failed"], 1);
+        assert_eq!(report["errored"], 1);
+        assert_eq!(report["not_run"], 0);
+        assert_eq!(report["total"], 3);
+        let tests = report["tests"].as_array().unwrap();
+        assert_eq!(tests.len(), 2, "errors are not tests");
+        let errors = report["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0]["manifest"]
+                .as_str()
+                .unwrap()
+                .ends_with("c_err.toml")
+        );
+        assert!(
+            errors[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("NO_SUCH_SYMBOL")
+        );
+    }
+}
+
+#[test]
+fn a_serial_run_stops_at_the_error_and_says_what_it_did_not_run() {
+    let dir = fresh_dir("err_serial_stop");
+    error_suite(&dir);
+    // Sorted: a_pass, aa_err, b_fail. The error stops the serial run.
+    std::fs::copy(dir.join("c_err.toml"), dir.join("aa_err.toml")).unwrap();
+    let out = run(
+        &[
+            "a_pass.toml",
+            "aa_err.toml",
+            "b_fail.toml",
+            "--report",
+            "json",
+        ],
+        &dir,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    assert!(stdout.contains("PASS a_pass"), "{stdout}");
+    assert!(!stdout.contains("b_fail"), "b_fail was not run: {stdout}");
+    let report = json_of(&stdout);
+    assert_eq!(report["errored"], 1);
+    assert_eq!(report["not_run"], 1);
+    assert_eq!(report["total"], 3);
+}
+
+#[test]
+fn update_rewrites_the_valid_manifests_and_never_the_errored_one() {
+    let dir = fresh_dir("err_update");
+    error_suite(&dir);
+    let before = std::fs::read(dir.join("c_err.toml")).unwrap();
+    let out = run(&[".", "--update", "--jobs", "4"], &dir);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(std::fs::read(dir.join("c_err.toml")).unwrap(), before);
+    let b = std::fs::read_to_string(dir.join("b_fail.toml")).unwrap();
+    assert!(
+        !b.contains("0000000000000000"),
+        "b_fail's hash was updated: {b}"
+    );
+}

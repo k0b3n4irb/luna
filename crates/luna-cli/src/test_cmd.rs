@@ -742,15 +742,20 @@ pub(crate) fn run_tests(
         return ExitCode::from(2);
     }
 
+    // A manifest-level error no longer hides the others: every outcome
+    // computed is reported, each error is named, and the exit code is 2.
     let mut outcomes: Vec<TestOutcome> = Vec::new();
+    let mut errors: Vec<(PathBuf, String)> = Vec::new();
+    let mut not_run = 0usize;
     for (path, result) in manifests.iter().zip(run_all(&manifests, jobs, render_all)) {
         match result {
-            Ok(outcome) => outcomes.push(outcome),
-            Err(e) => {
+            Some(Ok(outcome)) => outcomes.push(outcome),
+            Some(Err(e)) => {
                 // A malformed manifest is a usage error, not a test failure.
-                eprintln!("error: {}: {e}", path.display());
-                return ExitCode::from(2);
+                eprintln!("ERROR {}: {e}", path.display());
+                errors.push((path.clone(), e));
             }
+            None => not_run += 1,
         }
     }
 
@@ -818,9 +823,19 @@ pub(crate) fn run_tests(
     } else {
         String::new()
     };
+    let total = outcomes.len() + errors.len() + not_run;
+    let errored_part = if errors.is_empty() {
+        String::new()
+    } else {
+        format!(", {} errored", errors.len())
+    };
+    let not_run_part = if not_run == 0 {
+        String::new()
+    } else {
+        format!(", {not_run} not run")
+    };
     println!(
-        "{passed} passed, {updated_part}{failed} failed, {skipped} skipped, {} total",
-        outcomes.len()
+        "{passed} passed, {updated_part}{failed} failed, {skipped} skipped{errored_part}{not_run_part}, {total} total"
     );
 
     if report_json {
@@ -829,7 +844,13 @@ pub(crate) fn run_tests(
             "failed": failed,
             "updated": updated,
             "skipped": skipped,
-            "total": outcomes.len(),
+            "errored": errors.len(),
+            "not_run": not_run,
+            "total": total,
+            "errors": errors.iter().map(|(path, e)| serde_json::json!({
+                "manifest": path.display().to_string(),
+                "error": e,
+            })).collect::<Vec<_>>(),
             "tests": outcomes.iter().map(|o| serde_json::json!({
                 "name": o.name,
                 "manifest": o.path.display().to_string(),
@@ -856,7 +877,9 @@ pub(crate) fn run_tests(
         );
     }
 
-    if update || failed == 0 {
+    if !errors.is_empty() {
+        ExitCode::from(2)
+    } else if update || failed == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
@@ -865,9 +888,10 @@ pub(crate) fn run_tests(
 
 /// Run every manifest, `jobs` at a time (0 = one per CPU), and return the
 /// results in manifest order — so the report does not depend on `jobs`.
-/// Serially, a malformed manifest stops the run where it stands, as it
-/// always has; in parallel the others still finish, and the first error in
-/// manifest order is the one reported.
+/// A manifest that errs stops the run: serially, the next ones are not
+/// started; in parallel, no worker takes a new group (the groups running
+/// finish). A manifest not run comes back `None`; every other result is
+/// kept, so the caller reports what was computed.
 ///
 /// Manifests chained through a battery file (one's `srm_out` is another's
 /// `srm_in`, or two write the same `srm_out`) form a group that runs
@@ -877,7 +901,7 @@ fn run_all(
     manifests: &[PathBuf],
     jobs: usize,
     render_all: bool,
-) -> Vec<Result<TestOutcome, String>> {
+) -> Vec<Option<Result<TestOutcome, String>>> {
     let jobs = match jobs {
         0 => std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
         n => n,
@@ -889,15 +913,18 @@ fn run_all(
         for path in manifests {
             let result = run_one(path, render_all);
             let stop = result.is_err();
-            out.push(result);
+            out.push(Some(result));
             if stop {
                 break;
             }
         }
+        out.resize_with(manifests.len(), || None);
         return out;
     }
     let groups = srm_groups(manifests);
     let next = std::sync::atomic::AtomicUsize::new(0);
+    // Set by the first worker to meet an error: no new group is taken.
+    let stop = std::sync::atomic::AtomicBool::new(false);
     let slots: Vec<std::sync::Mutex<Option<Result<TestOutcome, String>>>> = manifests
         .iter()
         .map(|_| std::sync::Mutex::new(None))
@@ -906,25 +933,39 @@ fn run_all(
         for _ in 0..jobs.min(groups.len()) {
             scope.spawn(|| {
                 loop {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
                     let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(group) = groups.get(g) else { break };
                     for &i in group {
                         let result = run_one(&manifests[i], render_all);
+                        let failed = result.is_err();
                         if let Ok(mut slot) = slots[i].lock() {
                             *slot = Some(result);
+                        }
+                        if failed {
+                            // The rest of an ordered group depends on this
+                            // one: it is not run either.
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
                         }
                     }
                 }
             });
         }
     });
+    let stopped = stop.load(std::sync::atomic::Ordering::Relaxed);
     slots
         .into_iter()
         .map(|slot| {
-            slot.into_inner()
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| Err("worker thread panicked".to_string()))
+            let result = slot.into_inner().ok().flatten();
+            // Empty with no error raised: the worker panicked; empty after
+            // one: the manifest was not run.
+            if result.is_none() && !stopped {
+                return Some(Err("worker thread panicked".to_string()));
+            }
+            result
         })
         .collect()
 }
@@ -3181,7 +3222,7 @@ mod tests {
 
     /// `--jobs` must not change the report: results come back in manifest
     /// order however the workers finish. Serially, the first malformed
-    /// manifest still stops the run.
+    /// manifest still stops the run (the rest come back `None`).
     #[test]
     fn parallel_results_keep_manifest_order() {
         let dir = std::env::temp_dir().join(format!("luna-jobs-{}", std::process::id()));
@@ -3201,7 +3242,11 @@ mod tests {
             .collect();
         let parallel = super::run_all(&manifests, 3, false);
         assert_eq!(parallel.len(), 7);
+        // The first error stops new groups, so how many ran depends on
+        // timing; each one that did keeps its own slot, in manifest order.
+        assert!(parallel[0].is_some(), "the first group always runs");
         for (i, r) in parallel.iter().enumerate() {
+            let Some(r) = r else { continue };
             let e = r.as_ref().err().expect("every manifest fails");
             let expected = if i % 2 == 0 {
                 "reading ROM"
@@ -3210,10 +3255,12 @@ mod tests {
             };
             assert!(e.contains(expected), "manifest {i}: {e}");
         }
+        let serial = super::run_all(&manifests, 1, false);
+        assert_eq!(serial.len(), 7, "one slot per manifest");
         assert_eq!(
-            super::run_all(&manifests, 1, false).len(),
+            serial.iter().filter(|r| r.is_some()).count(),
             1,
-            "serial stops at the first"
+            "serial stops at the first; the others are not run"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
