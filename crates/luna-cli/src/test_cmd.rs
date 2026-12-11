@@ -1172,9 +1172,25 @@ fn shape_of(
         .collect::<Option<Vec<_>>>()?;
     let last_checkpoint = m.checkpoint.iter().filter_map(|c| c.at_frame).max();
     let last = m.frames.unwrap_or(0).max(last_checkpoint.unwrap_or(0));
+    // A checkpoint that only feeds inputs (no `values`, `ppu`, `gsu`, `dsp`,
+    // `delta` or `fbhash`) reads nothing: the shared beginning may run past
+    // it, its inputs being part of the event list that is compared. A
+    // `delta` assert measures against the PREVIOUS checkpoint, input-only
+    // ones included, so a manifest with any `delta` keeps every checkpoint
+    // as a read.
+    let reads = |c: &Checkpoint| {
+        !c.values.is_empty()
+            || !c.ppu.is_empty()
+            || !c.gsu.is_empty()
+            || !c.dsp.is_empty()
+            || !c.delta.is_empty()
+            || c.fbhash.is_some()
+    };
+    let any_delta = m.checkpoint.iter().any(|c| !c.delta.is_empty());
     let first_read = m
         .checkpoint
         .iter()
+        .filter(|c| any_delta || reads(c))
         .filter_map(|c| c.at_frame)
         .min()
         .unwrap_or(last)
@@ -3876,6 +3892,23 @@ mod tests {
             std::fs::write(&path, body).unwrap();
             assert!(super::shape_of(i, &path, &mut hashes).is_none(), "{extra}");
         }
+        // A checkpoint that only feeds inputs reads nothing: it does not bound
+        // the shared beginning, unless a `delta` assert measures against it.
+        let mut first = |body: &str| {
+            let path = dir.join("cp.toml");
+            std::fs::write(&path, body).unwrap();
+            super::shape_of(0, &path, &mut hashes).unwrap().first_read
+        };
+        let head = "rom = \"x.sfc\"\nframes = 100\ninput = \"20:0x1000\"\n";
+        let inputs_only = "[[checkpoint]]\nat_frame = 35\ninput = \"40:0x0100\"\n";
+        assert_eq!(first(&format!("{head}{inputs_only}")), 100);
+        let values = "[[checkpoint]]\nat_frame = 60\n[checkpoint.values]\n\"00:0010\" = 1\n";
+        assert_eq!(first(&format!("{head}{inputs_only}{values}")), 60);
+        let fbhash = "[[checkpoint]]\nat_frame = 50\nfbhash = \"0\"\n";
+        assert_eq!(first(&format!("{head}{inputs_only}{fbhash}")), 50);
+        let delta =
+            "[[checkpoint]]\nat_frame = 70\n[checkpoint.delta]\n\"00:0010\" = \"changed\"\n";
+        assert_eq!(first(&format!("{head}{inputs_only}{delta}")), 35);
         // `steps` bounds a run in instructions; a missing ROM is for `run_one`.
         let steps = dir.join("steps.toml");
         std::fs::write(&steps, "rom = \"x.sfc\"\nsteps = 10\n").unwrap();
