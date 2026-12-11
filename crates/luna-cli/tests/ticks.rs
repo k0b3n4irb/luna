@@ -868,3 +868,380 @@ fn intervals_measures_the_ticks_of_a_record() {
         .expect("run luna");
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
 }
+
+// ---- Resuming from a state saved at a tick ----------------------------------
+
+/// The record file of the last `ticks()` call, as written.
+fn raw_record(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("record.jsonl")).expect("the record")
+}
+
+const RESUME_SPEC: &str = "format = 1\ntick = { symbol = \"tick\" }\nticks = 12\n\
+    [[zone]]\nname = \"halves\"\nat = \"half_a\"\nlength = 2\n\
+    [[zone]]\nname = \"pal\"\nat = \"CGRAM:0\"\nlength = 2\n";
+
+/// The whole run, the same run saving its state at tick 5, and the run
+/// resumed from that state: the first two are the same bytes, the third is
+/// the header and lines 5 and after.
+#[test]
+fn a_record_resumes_from_the_state_saved_at_a_tick() {
+    let dir = fresh_dir("resume");
+    let state = dir.join("t5.luna");
+    let (out, full) = ticks(&dir, RESUME_SPEC, &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let full_raw = raw_record(&dir);
+
+    let (out, _) = ticks(
+        &dir,
+        RESUME_SPEC,
+        &["--save-state-at", "5", state.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(raw_record(&dir), full_raw, "the flag changes the record");
+    assert!(state.metadata().unwrap().len() > 100_000);
+
+    let (out, resumed) = ticks(
+        &dir,
+        RESUME_SPEC,
+        &["--load-state", state.to_str().unwrap(), "--first-tick", "5"],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(resumed.len(), full.len() - 4, "{resumed:#?}");
+    assert_eq!(resumed[0], full[0], "the header");
+    assert_eq!(resumed[1]["t"], 5);
+    assert_eq!(resumed[1..], full[5..], "lines 5 and after");
+    assert_eq!(resumed.last().unwrap()["end"]["ticks"], 12);
+}
+
+/// A state is resumed at its tick, with the input script of arrivals: the
+/// first line says what changed since the previous tick, as in the whole run.
+#[test]
+fn a_resumed_record_keeps_the_input_of_the_arrivals() {
+    let dir = fresh_dir("resume_input");
+    std::fs::write(dir.join("pad.txt"), "2:0x1000\n4:0\n6:0x0080\n7:0x0080\n").unwrap();
+    // `input` is a top-level key: it goes before the first table.
+    let spec = RESUME_SPEC.replacen("ticks = 12\n", "ticks = 12\ninput = \"pad.txt\"\n", 1);
+    let (out, full) = ticks(&dir, &spec, &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    for n in [2usize, 3, 4, 6, 7, 8] {
+        let state = dir.join(format!("t{n}.luna"));
+        let (out, _) = ticks(
+            &dir,
+            &spec,
+            &["--save-state-at", &n.to_string(), state.to_str().unwrap()],
+        );
+        assert!(out.status.success(), "{}", text(&out));
+        let (out, resumed) = ticks(
+            &dir,
+            &spec,
+            &[
+                "--load-state",
+                state.to_str().unwrap(),
+                "--first-tick",
+                &n.to_string(),
+            ],
+        );
+        assert!(out.status.success(), "tick {n}: {}", text(&out));
+        assert_eq!(resumed[1..], full[n..], "resumed at tick {n}");
+    }
+}
+
+#[test]
+fn a_resumed_record_refuses_what_a_state_cannot_say() {
+    let dir = fresh_dir("resume_refused");
+    let state = dir.join("t3.luna");
+    let (out, _) = ticks(
+        &dir,
+        RESUME_SPEC,
+        &["--save-state-at", "3", state.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    std::fs::write(dir.join("pad.txt"), "2:0x1000\n").unwrap();
+    let resume = |spec: &str| {
+        let (out, lines) = ticks(
+            &dir,
+            spec,
+            &["--load-state", state.to_str().unwrap(), "--first-tick", "3"],
+        );
+        (out, lines)
+    };
+    let refused = |spec: &str, why: &str| {
+        let (out, lines) = resume(spec);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+        assert!(lines.is_empty(), "nothing is written");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(why),
+            "{why}: {}",
+            text(&out)
+        );
+    };
+    // Input counted by frame: the previous tick's frame is not in a state.
+    refused(
+        &format!(
+            "{BASE}ticks = 6\ninput = {{ file = \"pad.txt\", at = \"frame\" }}\n\
+             [[zone]]\nname = \"a\"\nat = \"half_a\"\nlength = 1\n"
+        ),
+        "clocked by frame",
+    );
+    // An `N+K` entry.
+    std::fs::write(dir.join("pad.txt"), "1+2:0x1000\n").unwrap();
+    refused(
+        &format!(
+            "{BASE}ticks = 6\ninput = \"pad.txt\"\n\
+             [[zone]]\nname = \"a\"\nat = \"half_a\"\nlength = 1\n"
+        ),
+        "`N+K`",
+    );
+    // Input counted from the start of the record, not from the tick routine.
+    std::fs::write(dir.join("pad.txt"), "2:0x1000\n").unwrap();
+    refused(
+        "format = 1\ntick = { symbol = \"tick\", if = \"[half_b] == 0\" }\nticks = 6\n\
+         input = \"pad.txt\"\n[[zone]]\nname = \"a\"\nat = \"half_a\"\nlength = 1\n",
+        "no `tick.if`",
+    );
+    // A poke on an arrival counts from power-on.
+    refused(
+        &format!(
+            "{BASE}ticks = 6\n[[poke]]\non = {{ symbol = \"tick\", hit = 2 }}\nat = \"half_b\"\n\
+             bytes = \"01\"\n[[zone]]\nname = \"a\"\nat = \"half_a\"\nlength = 1\n"
+        ),
+        "on an arrival",
+    );
+    // `until.hit` > 1 likewise.
+    refused(
+        &format!(
+            "{BASE}ticks = 9\nuntil = {{ symbol = \"tick_end\", hit = 4 }}\n\
+             [[zone]]\nname = \"a\"\nat = \"half_a\"\nlength = 1\n"
+        ),
+        "until.hit",
+    );
+    // Pictures anchored before the state.
+    refused(
+        &format!("{BASE}[shots]\nevery_frame = true\nfrom_tick = 2\ncount = 2\n"),
+        "from_tick",
+    );
+    // A first tick past the ticks asked for.
+    let (out, _) = ticks(
+        &dir,
+        &format!("{BASE}ticks = 2\n[[zone]]\nname = \"a\"\nat = \"half_a\"\nlength = 1\n"),
+        &["--load-state", state.to_str().unwrap(), "--first-tick", "3"],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+}
+
+#[test]
+fn a_state_of_another_rom_or_a_broken_one_is_refused() {
+    let dir = fresh_dir("resume_other");
+    let state = dir.join("t3.luna");
+    let (out, _) = ticks(
+        &dir,
+        RESUME_SPEC,
+        &["--save-state-at", "3", state.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    // Another ROM (the mode-5 game) loads the state of the slow-tick game.
+    let other = mode5_rom(&dir);
+    let spec = dir.join("other.toml");
+    std::fs::write(
+        &spec,
+        "format = 1\ntick = { symbol = \"tick\" }\nticks = 3\n\
+         [[zone]]\nname = \"a\"\nat = \"7E:0010\"\nlength = 1\n",
+    )
+    .unwrap();
+    let record = dir.join("other.jsonl");
+    let run = |state: &Path| {
+        Command::new(luna_bin())
+            .arg("ticks")
+            .arg(&other)
+            .args(["--force-mapper", "lorom", "--spec"])
+            .arg(&spec)
+            .arg("--out")
+            .arg(&record)
+            .arg("--load-state")
+            .arg(state)
+            .output()
+            .expect("run luna")
+    };
+    let out = run(&state);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("ROM mismatch"),
+        "{}",
+        text(&out)
+    );
+    assert!(!record.exists(), "no record for a refused state");
+    let broken = dir.join("broken.luna");
+    std::fs::write(&broken, b"not a state").unwrap();
+    let out = run(&broken);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    let out = run(&dir.join("missing.luna"));
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+}
+
+#[test]
+fn save_state_at_is_refused_or_reported_when_its_tick_never_comes() {
+    let dir = fresh_dir("save_never");
+    let state = dir.join("never.luna");
+    // Past the ticks asked for: refused, nothing runs.
+    let (out, lines) = ticks(
+        &dir,
+        &format!("{BASE}ticks = 3\n[[zone]]\nname = \"a\"\nat = \"half_a\"\nlength = 1\n"),
+        &["--save-state-at", "4", state.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(lines.is_empty() && !state.exists());
+    // Tick 0.
+    let (out, _) = ticks(
+        &dir,
+        RESUME_SPEC,
+        &["--save-state-at", "0", state.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    // The run ends first: the record is written, the exit is 1, no file.
+    let (out, lines) = ticks(
+        &dir,
+        &format!("{BASE}until_frame = 5\n[[zone]]\nname = \"a\"\nat = \"half_a\"\nlength = 1\n"),
+        &["--save-state-at", "9", state.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(!lines.is_empty() && !state.exists());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no state written"),
+        "{}",
+        text(&out)
+    );
+}
+
+/// The pictures and the sound of the frames after the anchor are those of
+/// the whole run; an anchor on the state's own tick is refused as it runs,
+/// its first picture being the frame the state was saved in.
+#[test]
+fn a_resumed_run_writes_the_pictures_and_the_sound_of_the_whole_run() {
+    let dir = fresh_dir("resume_frames");
+    let state = dir.join("t4.luna");
+    let wav = dir.join("sound.wav");
+    let spec = |from: u32| {
+        format!(
+            "{BASE}ticks = 9\n[shots]\nevery_frame = true\nfrom_tick = {from}\ncount = 5\n\
+             [[zone]]\nname = \"a\"\nat = \"half_a\"\nlength = 1\n"
+        )
+    };
+    let wav_arg = wav.to_str().unwrap();
+    let state_arg = state.to_str().unwrap();
+    let (out, full) = ticks(
+        &dir,
+        &spec(6),
+        &["--audio-out", wav_arg, "--save-state-at", "4", state_arg],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    let full_wav = std::fs::read(&wav).unwrap();
+    let shots = PathBuf::from(full[0]["shots_dir"].as_str().unwrap());
+    let full_pngs: Vec<Vec<u8>> = (1..=5)
+        .map(|n| std::fs::read(shots.join(format!("f{n:06}.png"))).unwrap())
+        .collect();
+    let _ = std::fs::remove_dir_all(&shots);
+    let _ = std::fs::remove_file(&wav);
+
+    let (out, resumed) = ticks(
+        &dir,
+        &spec(6),
+        &[
+            "--audio-out",
+            wav_arg,
+            "--load-state",
+            state_arg,
+            "--first-tick",
+            "4",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        resumed[1..],
+        full[4..],
+        "lines 4 and after, end line included"
+    );
+    for (n, png) in (1..=5).zip(&full_pngs) {
+        let got = std::fs::read(shots.join(format!("f{n:06}.png"))).unwrap();
+        assert_eq!(&got, png, "picture {n}");
+    }
+    assert_eq!(std::fs::read(&wav).unwrap(), full_wav, "the sound");
+
+    // Anchored on the state's own tick: the frame it was saved in was not
+    // computed by this run, which says so.
+    let (out, _) = ticks(
+        &dir,
+        &spec(4),
+        &[
+            "--audio-out",
+            wav_arg,
+            "--load-state",
+            state_arg,
+            "--first-tick",
+            "4",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("frame in flight"),
+        "{}",
+        text(&out)
+    );
+}
+
+/// `luna state --save-state` writes the blob at the end of the run, and a
+/// run resumed from it ends where the straight run does.
+#[test]
+fn state_saves_its_end_and_a_run_resumes_from_it() {
+    let dir = fresh_dir("state_save");
+    let rom = slow_tick_rom(&dir);
+    let state = |extra: &[&str], json: &str| {
+        let out = Command::new(luna_bin())
+            .arg("state")
+            .arg(&rom)
+            .args(["--force-mapper", "lorom", "--print-fbhash", "--out"])
+            .arg(dir.join(json))
+            .args(extra)
+            .output()
+            .expect("run luna");
+        assert!(out.status.success(), "{}", text(&out));
+        let fbhash = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find(|l| l.starts_with("fbhash="))
+            .expect("fbhash")
+            .to_string();
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(json)).unwrap()).unwrap();
+        (fbhash, json)
+    };
+    let blob = dir.join("mid.luna");
+    let blob_arg = blob.to_str().unwrap();
+    let (full_hash, full) = state(&["--until-frame", "8"], "full.json");
+    let (_, _) = state(
+        &["--until-frame", "5", "--save-state", blob_arg],
+        "half.json",
+    );
+    assert!(blob.metadata().unwrap().len() > 100_000);
+    let (hash, resumed) = state(
+        &["--load-state", blob_arg, "--until-frame", "8"],
+        "resumed.json",
+    );
+    assert_eq!(hash, full_hash);
+    for key in ["cpu", "ppu", "cpu_regs", "scheduler", "dma"] {
+        assert_eq!(resumed[key], full[key], "{key}");
+    }
+    // Written after the other outputs, and a bad path is an error.
+    let out = Command::new(luna_bin())
+        .arg("state")
+        .arg(&rom)
+        .args([
+            "--force-mapper",
+            "lorom",
+            "--until-frame",
+            "2",
+            "--save-state",
+        ])
+        .arg(dir.join("no-such-dir").join("x.luna"))
+        .output()
+        .expect("run luna");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+}

@@ -838,6 +838,7 @@ pub(crate) fn run_state(
     dsp1_rom: Option<&std::path::Path>,
     sym: Option<&std::path::Path>,
     load_state_path: Option<&std::path::Path>,
+    save_state_path: Option<&std::path::Path>,
     wdm_out: Option<&std::path::Path>,
     print_fbhash: bool,
     call_stack: bool,
@@ -1982,6 +1983,20 @@ pub(crate) fn run_state(
     if print_fbhash && let Err(e) = crate::output::print_fbhash(&em, native_res, false) {
         eprintln!("error: could not hash frame: {e}");
         return ExitCode::from(1);
+    }
+    // --save-state: the machine as the run leaves it, after every output.
+    if let Some(path) = save_state_path {
+        match em
+            .save_state()
+            .map_err(|e| e.to_string())
+            .and_then(|blob| std::fs::write(path, blob).map_err(|e| e.to_string()))
+        {
+            Ok(()) => eprintln!("save state written to {}", path.display()),
+            Err(e) => {
+                eprintln!("error: --save-state {}: {e}", path.display());
+                return ExitCode::from(1);
+            }
+        }
     }
     if assert_failed || step_failed {
         ExitCode::from(1)

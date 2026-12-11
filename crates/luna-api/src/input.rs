@@ -236,6 +236,30 @@ impl InputScript {
         Ok(())
     }
 
+    /// Stand the script where a run that already counted `arrivals`
+    /// arrivals on the clock routine stands: the events of those arrivals
+    /// are behind it (their effect is in the machine the run resumes), the
+    /// next arrival is `arrivals + 1`. Only for a script without `N+K`
+    /// entries, whose scheduling needs the frames of earlier arrivals.
+    pub(crate) fn resume_at_arrival(&mut self, arrivals: u64) {
+        self.arrivals = arrivals;
+        self.next = self.events.partition_point(|&(at, _)| at <= arrivals);
+    }
+
+    /// The mask joypad `port` (0-based) holds once every event up to
+    /// `arrival` is applied: the last such event for that port, or 0.
+    pub(crate) fn pad_mask_after(&self, port: u8, arrival: u64) -> u16 {
+        self.events
+            .iter()
+            .take_while(|&&(at, _)| at <= arrival)
+            .filter_map(|&(_, ev)| match ev {
+                InputEvent::Pad { port: p, mask } if p == port => Some(mask),
+                _ => None,
+            })
+            .last()
+            .unwrap_or(0)
+    }
+
     /// Every event, frame-sorted.
     #[must_use]
     pub fn events(&self) -> &[(u64, InputEvent)] {

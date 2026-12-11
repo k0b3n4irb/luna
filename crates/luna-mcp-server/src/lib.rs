@@ -2208,6 +2208,20 @@ pub struct RecordTicksParams {
     /// as its images, from the same anchor tick). Needs `every_frame`.
     #[serde(default)]
     pub audio_out: Option<String>,
+    /// Write the machine state (the blob of `save_state`) to
+    /// `save_state_file` at this tick, just before the tick routine's first
+    /// instruction, without changing the record. Needs `save_state_file`.
+    #[serde(default)]
+    pub save_state_at: Option<u64>,
+    /// Where `save_state_at` writes its state.
+    #[serde(default)]
+    pub save_state_file: Option<String>,
+    /// The machine stands on the arrival of this tick, from a state loaded
+    /// with `load_state` (saved by `save_state_at`): the record resumes
+    /// there, its first line numbered so. Without it the record starts from
+    /// the machine as it is, counting from tick 1.
+    #[serde(default)]
+    pub resume_first_tick: Option<u64>,
 }
 
 /// `record_ticks` result.
@@ -3885,6 +3899,19 @@ impl LunaServer {
             base_dir: std::path::Path::new("."),
             shots_dir,
             audio_out: params.audio_out.as_deref().map(std::path::Path::new),
+            save_state_at: match (params.save_state_at, params.save_state_file.as_deref()) {
+                (Some(n), Some(file)) => Some((n, std::path::Path::new(file))),
+                (None, None) => None,
+                _ => {
+                    return Err(ErrorData::invalid_params(
+                        "save_state_at and save_state_file go together".to_string(),
+                        None,
+                    ));
+                }
+            },
+            resume: params
+                .resume_first_tick
+                .map(|first_tick| luna_api::TickResume { first_tick }),
         };
         let mut em = self.emulator.lock().await;
         let (outcome, record) = if let Some(path) = &params.out {

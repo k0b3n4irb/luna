@@ -220,6 +220,28 @@ pub struct TickRecordOptions<'a> {
     /// A WAV of the sound of the `every_frame` interval: the same frames as
     /// its images, counted from the same anchor. Needs `every_frame`.
     pub audio_out: Option<&'a Path>,
+    /// Write the machine state (the blob of [`Emulator::save_state`]) to
+    /// this file at the `N`-th tick, at the point of its line: just before
+    /// the tick routine's first instruction. The record is not changed.
+    pub save_state_at: Option<(u64, &'a Path)>,
+    /// The machine the call starts from is a state saved at a tick (by
+    /// `save_state_at`): the record resumes from it. See [`TickResume`].
+    pub resume: Option<TickResume>,
+}
+
+/// A record resumed from a state saved at a tick arrival: the state was
+/// loaded into the emulator, which stands on the tick routine's first
+/// instruction.
+///
+/// The first line written is that arrival, numbered `first_tick`, and the
+/// lines after it are those of the whole run from power-on. What a state
+/// cannot say about the history before it, a resumed run refuses rather
+/// than guesses (see [`Emulator::record_ticks`]).
+#[derive(Debug, Clone, Copy)]
+pub struct TickResume {
+    /// The number of the arrival the state stands at (counted from 1, as
+    /// the record's `t`).
+    pub first_tick: u64,
 }
 
 /// How a record ended.
@@ -996,6 +1018,13 @@ struct Recorder<'w> {
     pads: Vec<(u8, Option<u16>)>,
     limit: Option<u64>,
     t: u64,
+    /// `save_state_at`: the tick and the file, until it is written.
+    save_at: Option<(u64, PathBuf)>,
+    saved: bool,
+    /// A resumed run: the first frame count at which a picture is whole.
+    /// The state's frame in flight was not composed if the run that saved
+    /// it computed no pictures, and the frame after it is drawn over it.
+    picture_floor: Option<u64>,
     out: &'w mut dyn Write,
     error: Option<String>,
 }
@@ -1093,6 +1122,13 @@ impl Recorder<'_> {
         if !f.armed || !f.pending() {
             return false;
         }
+        if let Err(e) = self.check_picture(em, "an image of `every_frame`") {
+            self.error = Some(e);
+            return true;
+        }
+        let Some(f) = &mut self.frames else {
+            return false;
+        };
         let png = if f.native {
             em.render_frame_png_native()
         } else {
@@ -1119,8 +1155,30 @@ impl Recorder<'_> {
         !f.pending() && self.limit.is_none_or(|_| self.ticks_done)
     }
 
+    /// The error of a picture asked for before the frames it is made of
+    /// were computed by this run (a resumed run only).
+    fn check_picture(&self, em: &Emulator, what: &str) -> Result<(), String> {
+        let frame = em.frame_count().map_err(|e| e.to_string())?;
+        match self.picture_floor {
+            Some(floor) if frame < floor => Err(format!(
+                "{what}: frame {frame} is drawn from the frame in flight when the state was \
+                 saved, which this run did not compute; pictures are whole from frame {floor} \
+                 (ask for a later tick, or for the pictures of the whole run)"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn write_tick(&mut self, em: &mut Emulator) -> Result<(), String> {
         let t = self.t;
+        if let Some((n, path)) = &self.save_at
+            && *n == t
+        {
+            let blob = em.save_state().map_err(|e| e.to_string())?;
+            std::fs::write(path, blob)
+                .map_err(|e| format!("save_state_at `{}`: {e}", path.display()))?;
+            self.saved = true;
+        }
         if let Some(f) = &mut self.frames
             && f.from_tick == t
         {
@@ -1149,6 +1207,7 @@ impl Recorder<'_> {
         let input = (!changed.is_empty()).then_some(changed);
         let screen = match &self.shots {
             Some((ticks, native, dir)) if ticks.contains(&t) => {
+                self.check_picture(em, &format!("tick {t}: picture"))?;
                 let (png, hash) = if *native {
                     (em.render_frame_png_native(), em.frame_hash_native())
                 } else {
@@ -1260,6 +1319,66 @@ fn check_spec(spec: &TickSpec) -> Result<(), String> {
     Ok(())
 }
 
+/// What a resumed record cannot honour, because the state does not carry
+/// the history it depends on: refused, never guessed.
+fn resume_checks(
+    spec: &TickSpec,
+    first_tick: u64,
+    tick_pc: u32,
+    until: Option<&(u32, u64, Option<Expression>)>,
+    script: &InputScript,
+) -> Result<(), String> {
+    if first_tick == 0 {
+        return Err("first tick: ticks count from 1".to_string());
+    }
+    if let Some(limit) = spec.ticks.filter(|&l| first_tick > l) {
+        return Err(format!(
+            "the state is at tick {first_tick}, past the {limit} ticks asked for"
+        ));
+    }
+    if spec.poke.iter().any(|p| p.on.is_some()) {
+        return Err(
+            "a [[poke]] on an arrival counts arrivals from power-on, which a state does not \
+             say: use `tick`, or record from power-on"
+                .to_string(),
+        );
+    }
+    if let Some(u) = until.filter(|u| u.1 > 1) {
+        return Err(format!(
+            "until.hit {} counts arrivals from the start of the record, which a state does not \
+             say: use hit = 1, or record from power-on",
+            u.1
+        ));
+    }
+    if script.is_empty() {
+        return Ok(());
+    }
+    if script.clock_pc().is_none() {
+        return Err(
+            "an input clocked by frame cannot resume: the `input` field of the first line says \
+             what changed since the previous tick, whose frame a state does not say; clock the \
+             input by a routine (`at`), or record from power-on"
+                .to_string(),
+        );
+    }
+    if script.has_after() {
+        return Err(
+            "an `N+K` input entry schedules frames from earlier arrivals, which a state does \
+             not say: record from power-on"
+                .to_string(),
+        );
+    }
+    if script.clock_pc() != Some(tick_pc) || spec.tick.cond.is_some() || spec.start.is_some() {
+        return Err(
+            "an input resumes only when it counts the tick routine's arrivals with no `tick.if` \
+             and no `start` (its arrival numbers are then the tick numbers, which is all a \
+             state is given): record from power-on"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 impl Emulator {
     /// Record `spec` from the current state, as `tick-record` JSONL into
     /// `out`: a header, one line per tick, an end line.
@@ -1324,21 +1443,57 @@ impl Emulator {
         for z in &spec.zone {
             zones.push((z.name.clone(), resolve_zone(self, z)?, z.length));
         }
-        let pokes = spec
+        let mut pokes = spec
             .poke
             .iter()
             .map(|p| resolve_poke(self, p))
             .collect::<Result<Vec<_>, _>>()?;
         let (mut script, inputs, inputs2) = self.tick_inputs(spec, options.base_dir)?;
-        let pads: Vec<(u8, Option<u16>)> = inputs
+        let mut pads: Vec<(u8, Option<u16>)> = inputs
             .iter()
             .chain(&inputs2)
             .map(|i| (i.port, None))
             .collect();
+        if let Some((n, _)) = options.save_state_at {
+            if n == 0 {
+                return Err("save_state_at: ticks count from 1".to_string());
+            }
+            if let Some(limit) = spec.ticks.filter(|&l| n > l) {
+                return Err(format!(
+                    "save_state_at {n}: the record stops at tick {limit} (`ticks`)"
+                ));
+            }
+            if let Some(r) = options.resume.filter(|r| n < r.first_tick) {
+                return Err(format!(
+                    "save_state_at {n}: the resumed record starts at tick {}",
+                    r.first_tick
+                ));
+            }
+        }
+        if let Some(r) = options.resume {
+            resume_checks(spec, r.first_tick, tick_pc, until.as_ref(), &script)?;
+            let before = r.first_tick - 1;
+            if !script.is_empty() {
+                // The arrivals counted are the ticks; the masks the pads
+                // held at the previous line are what the script gave them.
+                script.resume_at_arrival(before);
+                if before > 0 {
+                    for (port, last) in &mut pads {
+                        *last = Some(script.pad_mask_after(*port - 1, before));
+                    }
+                }
+            }
+            for p in &mut pokes {
+                // Written before the state was saved: it is in the machine.
+                p.done = matches!(p.when, PokeWhen::Tick(n) if n < r.first_tick);
+            }
+        }
         if (spec.srm_in.is_some() || spec.srm_out.is_some()) && self.sram().is_empty() {
             return Err("srm_in / srm_out: this cartridge has no battery RAM".to_string());
         }
-        if let Some(file) = &spec.srm_in {
+        // A resumed machine carries the cartridge RAM of its tick: loading
+        // `srm_in` over it would be the start of the run, not this point.
+        if let Some(file) = spec.srm_in.as_ref().filter(|_| options.resume.is_none()) {
             let path = options.base_dir.join(file);
             let data =
                 std::fs::read(&path).map_err(|e| format!("srm_in `{}`: {e}", path.display()))?;
@@ -1346,6 +1501,17 @@ impl Emulator {
                 .map_err(|e| format!("srm_in `{}`: {e}", path.display()))?;
         }
         let every_frame = spec.shots.as_ref().is_some_and(|s| s.every_frame);
+        if let (Some(r), Some(s)) = (options.resume, &spec.shots)
+            && s.every_frame
+            && s.from_tick.is_some_and(|n| n < r.first_tick)
+        {
+            return Err(format!(
+                "shots.from_tick {}: the pictures follow that tick, and the state is at tick \
+                 {}; anchor at that tick or later",
+                s.from_tick.unwrap_or(0),
+                r.first_tick
+            ));
+        }
         if options.audio_out.is_some() && !every_frame {
             return Err(
                 "audio_out: the sound goes with the `every_frame` pictures; give `[shots]` \
@@ -1465,7 +1631,7 @@ impl Emulator {
             tick_pc,
             tick_cond,
             start_matches: 0,
-            started: start.is_none(),
+            started: start.is_none() || options.resume.is_some(),
             start,
             until,
             until_matches: 0,
@@ -1477,17 +1643,28 @@ impl Emulator {
             ticks_done: false,
             pads,
             limit: spec.ticks,
-            t: 0,
+            t: options.resume.map_or(0, |r| r.first_tick - 1),
+            save_at: options.save_state_at.map(|(n, p)| (n, p.to_path_buf())),
+            saved: false,
+            picture_floor: options.resume.map(|_| self.frame_count().unwrap_or(0) + 2),
             out,
             error: None,
         };
-        if rec.frames.as_ref().is_some_and(|f| f.audio.is_some()) {
+        // The sound queued before the call is not the interval's: unless
+        // the state was saved in the middle of it.
+        if options.resume.is_none() && rec.frames.as_ref().is_some_and(|f| f.audio.is_some()) {
             // What was queued before the call is not the interval's sound.
             self.drain_audio(usize::MAX).map_err(|e| e.to_string())?;
         }
-        let frame_bound = spec
-            .until_frame
-            .unwrap_or_else(|| self.frame_count().unwrap_or(0) + FRAME_CAP);
+        let frame_bound = spec.until_frame.unwrap_or_else(|| {
+            // A resumed run is the end of a run from power-on.
+            let base = if options.resume.is_some() {
+                0
+            } else {
+                self.frame_count().unwrap_or(0)
+            };
+            base + FRAME_CAP
+        });
         let run = self.run_script_watching(
             &mut script,
             ScriptBound::Frame(frame_bound),
@@ -1706,6 +1883,13 @@ impl Emulator {
             failures.push(format!(
                 "until `{}` (arrival {}) was not reached ({reason})",
                 u.symbol, u.hit
+            ));
+        }
+        if let Some((n, _)) = options.save_state_at
+            && !rec.saved
+        {
+            failures.push(format!(
+                "save_state_at {n}: tick {n} was not reached ({reason}): no state written"
             ));
         }
         if let Some(file) = &spec.srm_out {

@@ -307,6 +307,13 @@ enum Command {
         /// CLI can't reach without input). The state must match this ROM.
         #[arg(long = "load-state")]
         load_state: Option<PathBuf>,
+        /// Write the machine state (the `.luna` blob the GUI's slots and
+        /// `--load-state` read) at the end of the run, after the bounds and
+        /// every other output. Pair it with `--load-state` to cut a long run
+        /// in two. The last frame is composed, so the picture it holds is
+        /// whole (not with `--no-render`).
+        #[arg(long = "save-state", value_name = "FILE")]
+        save_state: Option<PathBuf>,
         /// Write captured `WDM $xx` executions (the SDK breakpoint /
         /// `SNES_ASSERT` channel) to this file — parity with `luna run`,
         /// so an input-driven test keeps the WDM oracle.
@@ -1470,6 +1477,24 @@ enum Command {
         /// power-on. Needs `[shots] every_frame = true`.
         #[arg(long = "audio-out")]
         audio_out: Option<PathBuf>,
+        /// Write the machine state (the `.luna` blob of `luna state
+        /// --load-state` and the GUI slots) at the Nth tick, at the point
+        /// of its line: just before the tick routine's first instruction.
+        /// The record is byte for byte the same with or without it. Resume
+        /// it with `--load-state FILE --first-tick N`.
+        #[arg(long = "save-state-at", num_args = 2, value_names = ["N", "FILE"])]
+        save_state_at: Option<Vec<String>>,
+        /// Resume the record from a state written by `--save-state-at`: the
+        /// first line is that arrival (numbered by `--first-tick`), the
+        /// lines after it are those of the whole run. Exit 2 when the state
+        /// is another ROM's or another version's, or when the spec depends
+        /// on history the state does not carry (the message says which).
+        #[arg(long = "load-state", value_name = "FILE")]
+        load_state: Option<PathBuf>,
+        /// With `--load-state`: the number of the arrival the state stands
+        /// at (the `N` it was saved with).
+        #[arg(long = "first-tick", value_name = "N", requires = "load_state")]
+        first_tick: Option<u64>,
         /// Print the JSON Schema of the three kinds of line and exit — no
         /// ROM needed.
         #[arg(long)]
@@ -2023,6 +2048,7 @@ fn main() -> ExitCode {
             dsp1_rom,
             sym,
             load_state,
+            save_state,
             dump_vram,
             out,
             screenshot,
@@ -2188,6 +2214,7 @@ fn main() -> ExitCode {
                 dsp1_rom.as_deref(),
                 sym.as_deref(),
                 load_state.as_deref(),
+                save_state.as_deref(),
                 wdm_out.as_deref(),
                 print_fbhash,
                 call_stack,
@@ -2490,6 +2517,9 @@ fn main() -> ExitCode {
             out,
             shots_dir,
             audio_out,
+            save_state_at,
+            load_state,
+            first_tick,
             schema,
             sym,
             force_mapper,
@@ -2514,6 +2544,17 @@ fn main() -> ExitCode {
                 eprintln!("error: <ROM> and --spec are required unless --schema is given");
                 return ExitCode::from(2);
             };
+            let save_state_at = match save_state_at.as_deref() {
+                None => None,
+                Some([n, file]) => match n.parse::<u64>() {
+                    Ok(n) if n >= 1 => Some((n, PathBuf::from(file))),
+                    _ => {
+                        eprintln!("error: --save-state-at {n}: a tick number, counted from 1");
+                        return ExitCode::from(2);
+                    }
+                },
+                Some(_) => unreachable!("clap takes exactly two values"),
+            };
             ticks::run_ticks(
                 &rom,
                 &ticks::TicksOptions {
@@ -2521,6 +2562,9 @@ fn main() -> ExitCode {
                     out: &out,
                     shots_dir: shots_dir.as_deref(),
                     audio_out: audio_out.as_deref(),
+                    save_state_at: save_state_at.as_ref().map(|(n, p)| (*n, p.as_path())),
+                    load_state: load_state.as_deref(),
+                    first_tick: first_tick.unwrap_or(1),
                     sym: sym.as_deref(),
                     force_mapper: force_mapper.as_deref(),
                     force_region: force_region.as_deref(),

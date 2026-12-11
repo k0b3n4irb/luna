@@ -118,7 +118,7 @@ pub use race_sweep::{
 };
 pub use ticks::{
     TICK_RECORD_VERSION, TickInput, TickInputTable, TickOutcome, TickPoint, TickPoke, TickPokeOn,
-    TickRecordOptions, TickShots, TickSpec, TickStart, TickZone, check_tick_condition,
+    TickRecordOptions, TickResume, TickShots, TickSpec, TickStart, TickZone, check_tick_condition,
     tick_record_schema, write_wav,
 };
 pub use ticks_compare::{
@@ -3615,6 +3615,9 @@ impl Emulator {
             restored.ppu.set_layer_capture(true);
         }
         *snes = restored;
+        // What the machine stands on is not what a watching run last
+        // reported: it may be a routine's arrival it has never seen.
+        self.watch_stood_at = None;
         Ok(())
     }
 

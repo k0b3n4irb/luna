@@ -2221,6 +2221,9 @@ async fn server_record_ticks_returns_the_record() {
             out: None,
             shots_dir: None,
             audio_out: None,
+            save_state_at: None,
+            save_state_file: None,
+            resume_first_tick: None,
         }))
         .await
         .unwrap()
@@ -2248,6 +2251,9 @@ async fn server_record_ticks_returns_the_record() {
             out: None,
             shots_dir: None,
             audio_out: None,
+            save_state_at: None,
+            save_state_file: None,
+            resume_first_tick: None,
         }))
         .await
     else {
@@ -2278,6 +2284,9 @@ async fn server_record_ticks_returns_the_record() {
             out: None,
             shots_dir: Some(dir.to_string_lossy().into_owned()),
             audio_out: Some(wav.to_string_lossy().into_owned()),
+            save_state_at: None,
+            save_state_file: None,
+            resume_first_tick: None,
         }))
         .await
         .unwrap()
@@ -2297,6 +2306,9 @@ async fn server_record_ticks_returns_the_record() {
             out: None,
             shots_dir: None,
             audio_out: Some(wav.to_string_lossy().into_owned()),
+            save_state_at: None,
+            save_state_file: None,
+            resume_first_tick: None,
         }))
         .await
     else {

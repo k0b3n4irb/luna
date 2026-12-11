@@ -764,6 +764,9 @@ divergence of the game's state.
 | `--out <PATH>` | `-` | The record; `-` is stdout. |
 | `--shots-dir <DIR>` | `<OUT>.shots` | Where the `[shots]` pictures go. |
 | `--audio-out <FILE>` | — | A 16-bit stereo WAV of the sound of the `every_frame` pictures: the same frames, from the same anchor tick (see [a picture per frame](#a-picture-per-frame--every_frame)). Refused (exit 2) without `[shots] every_frame = true`. |
+| `--save-state-at <N> <FILE>` | — | Write the machine state at the `N`-th tick, at the point of its line (see [cutting a long run in two](#cutting-a-long-run-in-two----save-state-at-and---load-state)). The record is byte for byte the same with or without it. |
+| `--load-state <FILE>` | — | Resume the record from a state written by `--save-state-at`. Exit 2 when the state is another ROM's or another version's, or when the spec depends on history a state does not carry. |
+| `--first-tick <N>` | 1 | With `--load-state`: the number of the arrival the state stands at (the `N` it was saved with). |
 | `--schema` | — | Print the JSON Schema of the three kinds of line, and exit (no ROM needed). |
 | `--sym <PATH>` | `<ROM>.sym` | WLA-DX symbol file. |
 | `--force-mapper <M>` | auto | As in `state`. |
@@ -978,6 +981,67 @@ $ tail -1 clip.jsonl
 ffmpeg -framerate 60.0988 -i clip-png/f%06d.png -i clip.wav \
     -c:v mpeg4 -q:v 3 -c:a aac -shortest clip.mp4
 ```
+
+### Cutting a long run in two — `--save-state-at` and `--load-state`
+
+A record of a whole game can replay hours of emulated play, and every
+attempt replays them again. `--save-state-at N FILE` writes the machine at
+the `N`-th tick, at the very point of the record's line `N` (the tick
+routine's first instruction not yet run), without changing the record. A
+later run resumes from it:
+
+```
+$ luna ticks game.sfc --spec run.toml --out full.jsonl --save-state-at 40000 t40000.luna
+$ luna ticks game.sfc --spec run.toml --out tail.jsonl --load-state t40000.luna --first-tick 40000
+$ diff <(tail -n +40001 full.jsonl) <(tail -n +2 tail.jsonl)      # the same lines
+```
+
+The file is the blob `luna state --load-state` and the GUI's slots read.
+`--first-tick` says which arrival the state stands at (default 1): the first
+line written is that arrival, numbered so, and every line after it, and the
+end line, is that of the whole run. The header is the whole run's too.
+Resuming needs the same ROM and the same spec; a state of another ROM or of
+another save-state version is refused (exit 2) before the record is created.
+`--save-state-at` also needs its tick to be reached: past the spec's `ticks`
+it is refused (exit 2), and a run that ends first writes no file and exits 1.
+
+A state does not say how it got there, so what depends on the history before
+it is either carried or refused (exit 2, the message names the key):
+
+- **`start`** counts as reached; **`poke`** at a `tick` before the state is
+  already in the machine and is skipped.
+- **`srm_in`** is not loaded: the state carries the cartridge RAM of its
+  tick (a note says so).
+- **`input`** resumes when it counts the arrivals on the tick routine itself
+  (the default `at`) and the spec has no `tick.if` and no `start`: its
+  arrival numbers are then the tick numbers, which is what a state is given.
+  The first line's `in` field says what changed since the previous tick, as
+  in the whole run. Refused: an input counted by `frame` (the previous tick's
+  frame is not in a state), one with `N+K` entries (they schedule frames from
+  earlier arrivals), one counted by another routine or with `tick.if` or
+  `start` (its arrival numbers are not the tick numbers).
+- **A `poke` on an arrival** and **`until.hit` above 1** count arrivals from
+  the start of the record: refused. (`until.hit = 1` resumes.)
+- **`every_frame` pictures and `--audio-out`** resume when the anchor
+  (`from_tick`) is the state's tick or later: the pictures and the sound are
+  those of the whole run. A `from_tick` before the state is refused. The
+  frame in flight when the state was saved is drawn by the run that saved it,
+  and a run that composed no picture (a spec without `[shots]`) left it
+  incomplete: a resumed run asks for no picture before the second frame it
+  computes itself, and says so (exit 1) if an `every_frame` anchor or a
+  `shots.ticks` entry falls earlier. Save the state with a spec that has
+  `[shots]`, or anchor a few ticks later.
+- **`until_frame`** is a frame number of the whole run; without it the cap
+  of 36000 frames is counted from power-on.
+
+```
+$ luna ticks game.sfc --spec run.toml --load-state t40000.luna --first-tick 40000
+error: image 1 of `every_frame`: frame 12001 is drawn from the frame in flight when the state was saved, which this run did not compute; pictures are whole from frame 12002 (ask for a later tick, or for the pictures of the whole run)
+```
+
+The same options are the MCP `record_ticks` parameters `save_state_at` and
+`save_state_file`, and `resume_first_tick` (after a `load_state` of the
+state).
 
 ### Comparing two records — `--compare`
 

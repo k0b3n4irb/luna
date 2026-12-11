@@ -16,6 +16,11 @@ pub(crate) struct TicksOptions<'a> {
     pub out: &'a Path,
     pub shots_dir: Option<&'a Path>,
     pub audio_out: Option<&'a Path>,
+    /// `--save-state-at N FILE`.
+    pub save_state_at: Option<(u64, &'a Path)>,
+    /// `--load-state FILE`, with `--first-tick N` (1 by default).
+    pub load_state: Option<&'a Path>,
+    pub first_tick: u64,
     pub sym: Option<&'a Path>,
     pub force_mapper: Option<&'a str>,
     pub force_region: Option<&'a str>,
@@ -75,10 +80,32 @@ fn record(rom: &Path, o: &TicksOptions<'_>) -> Result<luna_api::TickOutcome, Str
         em.load_symbols(sym)
             .map_err(|e| format!("--sym {}: {e}", sym.display()))?;
     }
+    // The state is loaded before the spec is resolved, so a symbol is
+    // looked up against the machine the record runs; a refusal (another
+    // ROM, another version) stops before the record file exists.
+    let resume = match o.load_state {
+        Some(path) => {
+            let blob =
+                std::fs::read(path).map_err(|e| format!("--load-state {}: {e}", path.display()))?;
+            em.load_state(&blob)
+                .map_err(|e| format!("--load-state {}: {e}", path.display()))?;
+            if spec.srm_in.is_some() {
+                eprintln!(
+                    "note: srm_in is not loaded: the state carries the cartridge RAM of its tick"
+                );
+            }
+            Some(luna_api::TickResume {
+                first_tick: o.first_tick,
+            })
+        }
+        None => None,
+    };
     let options = luna_api::TickRecordOptions {
         base_dir: o.spec.parent().unwrap_or_else(|| Path::new(".")),
         shots_dir,
         audio_out: o.audio_out,
+        save_state_at: o.save_state_at,
+        resume,
     };
     // The record goes to a buffer until the spec is accepted, so a refused
     // spec leaves no file behind; then straight to its destination.

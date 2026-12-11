@@ -49,6 +49,7 @@ means that transport has no form of it.
 | a Mouse or a Super Scope | `--port1`, `--mouse`, `--superscope` | `set_port_device`, `set_mouse`, `set_superscope` | [Pointer devices](using/input-scripts.md#pointer-devices-mouse--super-scope) |
 | record what I played and replay it | `--input @file` | `start_input_capture`, `take_input_capture` | [MCP catalogue](using/mcp.md#mcp-tool-catalogue) |
 | resume from a save state | `luna state --load-state` | `save_state`, `load_state` | [Where Luna keeps its files](using/saves.md#where-luna-keeps-its-files) |
+| cut a long tick record in two, resume it at tick N | `luna ticks --save-state-at`, `--load-state`, `--first-tick` | `record_ticks` | [Cutting a long run in two](using/cli-analysis.md#cutting-a-long-run-in-two----save-state-at-and---load-state) |
 | carry the battery RAM across a power cycle | `--srm-out`, `--srm-in` | `sram_get`, `sram_set` | [Asserting on memory](using/cli-run-state.md#asserting-on-memory---assert---srm-in----srm-out) |
 | boot a ROM with a blank header | `--force-mapper`, `--force-region` | `load_rom {force_mapper, force_region}` | [`luna run`](using/cli-run-state.md#luna-run--quick-render--audio-dump) |
 | boot on the garbage RAM a console has | `--power-on random` | `load_rom {power_on}` | [`luna run`](using/cli-run-state.md#luna-run--quick-render--audio-dump) |
