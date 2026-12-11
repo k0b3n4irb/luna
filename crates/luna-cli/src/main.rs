@@ -220,6 +220,19 @@ enum Command {
         /// `render = false`, which keeps its meaning.
         #[arg(long = "render-all")]
         render_all: bool,
+        /// Run every manifest from power-on, on its own. By default
+        /// manifests that start from the same machine (the same ROM, mapper,
+        /// region, power-on RAM, ports) and press the same buttons for a
+        /// while are chained: each resumes from the state the one before took
+        /// at the frame where they part, so their common beginning is played
+        /// once. The report, the failure lines and the exit code are the
+        /// same; one stderr line, `prefix sharing: ...`, says what was
+        /// shared. A manifest with a `[[poke]]`, `inject_*_at`, `input_at`, an
+        /// `at_symbol` checkpoint, a `steps` bound, a battery file,
+        /// `[asserts.trace]`, or `input2` / `mouse` / `superscope` always
+        /// runs alone.
+        #[arg(long = "no-share")]
+        no_share: bool,
     },
     /// Serve the Luna MCP server on stdio.
     ///
@@ -2019,6 +2032,7 @@ fn main() -> ExitCode {
             report,
             jobs,
             render_all,
+            no_share,
         } => test_cmd::run_tests(
             &paths,
             update,
@@ -2026,6 +2040,7 @@ fn main() -> ExitCode {
             report.as_deref() == Some("json"),
             jobs,
             render_all,
+            !no_share,
         ),
         Command::Mcp {
             rom,

@@ -657,6 +657,7 @@ pub(crate) fn run_tests(
     report_json: bool,
     jobs: usize,
     render_all: bool,
+    share: bool,
 ) -> ExitCode {
     // Collect manifests: explicit files verbatim, directories scanned
     // recursively for `*.toml`.
@@ -696,7 +697,8 @@ pub(crate) fn run_tests(
     let mut outcomes: Vec<TestOutcome> = Vec::new();
     let mut errors: Vec<(PathBuf, String)> = Vec::new();
     let mut not_run = 0usize;
-    for (path, result) in manifests.iter().zip(run_all(&manifests, jobs, render_all)) {
+    let (results, shared) = run_all_with(&manifests, jobs, render_all, share);
+    for (path, result) in manifests.iter().zip(results) {
         match result {
             Some(Ok(outcome)) => outcomes.push(outcome),
             Some(Err(e)) => {
@@ -826,6 +828,15 @@ pub(crate) fn run_tests(
         );
     }
 
+    // One additive line: the report above is the same with or without.
+    if shared.resumed > 0 {
+        eprintln!(
+            "prefix sharing: {} manifest(s) resumed from a shared state, {} frame(s) not \
+             replayed, {} manifest(s) alone",
+            shared.resumed, shared.frames, shared.alone
+        );
+    }
+
     if !errors.is_empty() {
         ExitCode::from(2)
     } else if update || failed == 0 {
@@ -833,6 +844,24 @@ pub(crate) fn run_tests(
     } else {
         ExitCode::from(1)
     }
+}
+
+/// How many manifests resumed from a shared state and how many frames that
+/// saved: what the `prefix sharing` line reports.
+#[derive(Default)]
+struct ShareStats {
+    resumed: std::sync::atomic::AtomicUsize,
+    frames: std::sync::atomic::AtomicU64,
+}
+
+/// What a run of manifests shared (see [`run_all_with`]).
+struct Shared {
+    /// Manifests that resumed from a state a predecessor took.
+    resumed: usize,
+    /// Frames they did not replay.
+    frames: u64,
+    /// Manifests in no group of two or more, or not eligible.
+    alone: usize,
 }
 
 /// Run every manifest, `jobs` at a time (0 = one per CPU), and return the
@@ -846,31 +875,111 @@ pub(crate) fn run_tests(
 /// `srm_in`, or two write the same `srm_out`) form a group that runs
 /// serially in manifest order, as a serial run would; groups run in
 /// parallel with each other.
+#[cfg(test)]
 fn run_all(
     manifests: &[PathBuf],
     jobs: usize,
     render_all: bool,
 ) -> Vec<Option<Result<TestOutcome, String>>> {
+    run_all_with(manifests, jobs, render_all, false).0
+}
+
+/// [`run_all`], optionally sharing the common beginning of manifests that
+/// start from the same machine (`share`, see [`plan_groups`]): such
+/// manifests run one after another as a chain, each resuming from a state
+/// its predecessor took, so the frames they have in common are played once.
+/// The results are the same with or without.
+fn run_all_with(
+    manifests: &[PathBuf],
+    jobs: usize,
+    render_all: bool,
+    share: bool,
+) -> (Vec<Option<Result<TestOutcome, String>>>, Shared) {
     let jobs = match jobs {
         0 => std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
         n => n,
     }
     .min(manifests.len())
     .max(1);
+    let groups = plan_groups(manifests, share);
+    let chained = groups
+        .iter()
+        .any(|g| g.members.len() > 1 && g.cuts.iter().any(Option::is_some));
+    let stats = ShareStats::default();
+    let run_group =
+        |group: &Group, put: &mut dyn FnMut(usize, Result<TestOutcome, String>) -> bool| {
+            let mut carry: Option<Resume> = None;
+            for (k, &i) in group.members.iter().enumerate() {
+                let mut link = Link {
+                    resume: carry.take(),
+                    snapshot_at: group.cuts.get(k).copied().flatten(),
+                    pool_dma: group.pool_dma,
+                    pool_audio: group.pool_audio,
+                    ..Link::default()
+                };
+                let result = run_linked(&manifests[i], render_all, &mut link);
+                if let Some(frame) = link.resumed_from {
+                    stats
+                        .resumed
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    stats
+                        .frames
+                        .fetch_add(frame, std::sync::atomic::Ordering::Relaxed);
+                }
+                carry = link.taken.take();
+                if !put(i, result) {
+                    break;
+                }
+            }
+        };
+    let shared = |stats: &ShareStats| Shared {
+        resumed: stats.resumed.load(std::sync::atomic::Ordering::Relaxed),
+        frames: stats.frames.load(std::sync::atomic::Ordering::Relaxed),
+        alone: groups.iter().filter(|g| g.members.len() == 1).count(),
+    };
     if jobs == 1 {
-        let mut out = Vec::with_capacity(manifests.len());
-        for path in manifests {
+        let mut out: Vec<Option<Result<TestOutcome, String>>> =
+            (0..manifests.len()).map(|_| None).collect();
+        if chained {
+            // The chains run group by group, not in manifest order: stop at
+            // the first error, then settle the results as a run in manifest
+            // order would have left them.
+            for group in &groups {
+                let mut stop = false;
+                run_group(group, &mut |i, r| {
+                    stop = r.is_err();
+                    out[i] = Some(r);
+                    !stop
+                });
+                if stop {
+                    break;
+                }
+            }
+            let mut grouped = std::mem::take(&mut out);
+            let mut settled: Vec<Option<Result<TestOutcome, String>>> =
+                (0..manifests.len()).map(|_| None).collect();
+            for (i, slot) in grouped.iter_mut().enumerate() {
+                let result = slot
+                    .take()
+                    .unwrap_or_else(|| run_one(&manifests[i], render_all));
+                let stop = result.is_err();
+                settled[i] = Some(result);
+                if stop {
+                    break;
+                }
+            }
+            return (settled, shared(&stats));
+        }
+        for (i, path) in manifests.iter().enumerate() {
             let result = run_one(path, render_all);
             let stop = result.is_err();
-            out.push(Some(result));
+            out[i] = Some(result);
             if stop {
                 break;
             }
         }
-        out.resize_with(manifests.len(), || None);
-        return out;
+        return (out, shared(&stats));
     }
-    let groups = srm_groups(manifests);
     let next = std::sync::atomic::AtomicUsize::new(0);
     // Set by the first worker to meet an error: no new group is taken.
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -887,8 +996,7 @@ fn run_all(
                     }
                     let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(group) = groups.get(g) else { break };
-                    for &i in group {
-                        let result = run_one(&manifests[i], render_all);
+                    run_group(group, &mut |i, result| {
                         let failed = result.is_err();
                         if let Ok(mut slot) = slots[i].lock() {
                             *slot = Some(result);
@@ -897,15 +1005,15 @@ fn run_all(
                             // The rest of an ordered group depends on this
                             // one: it is not run either.
                             stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                            break;
                         }
-                    }
+                        !failed
+                    });
                 }
             });
         }
     });
     let stopped = stop.load(std::sync::atomic::Ordering::Relaxed);
-    slots
+    let results = slots
         .into_iter()
         .map(|slot| {
             let result = slot.into_inner().ok().flatten();
@@ -916,7 +1024,8 @@ fn run_all(
             }
             result
         })
-        .collect()
+        .collect();
+    (results, shared(&stats))
 }
 
 /// Union-find root, with path halving.
@@ -979,6 +1088,244 @@ fn srm_groups(manifests: &[PathBuf]) -> Vec<Vec<usize>> {
     groups
 }
 
+/// Fewest frames worth a shared state: below it, saving and loading the
+/// machine costs about what replaying them does.
+const MIN_SHARED_FRAMES: u64 = 4;
+
+/// What prefix sharing needs to know about one manifest.
+#[derive(Debug, Clone)]
+struct Shape {
+    /// Index in the manifest list.
+    index: usize,
+    /// Everything that sets the machine before its first observation: the
+    /// ROM's bytes, mapper, region, power-on RAM, firmware, symbols, ports,
+    /// the picture switch. Two manifests share a prefix only on equal keys.
+    key: String,
+    /// The joypad-1 events, frame-sorted: `(frame, mask)`.
+    events: Vec<(u64, u16)>,
+    /// The first frame whose machine the manifest reads (a checkpoint, or
+    /// the end of the run).
+    first_read: u64,
+    /// The frame the run ends on.
+    last: u64,
+    /// The manifest asserts the DMA tally / the pooled audio.
+    needs_dma: bool,
+    needs_audio: bool,
+}
+
+/// The shape of a manifest that may share a prefix, or `None`. Eligible: a
+/// run bounded in frames whose past the manifest and its observers can say
+/// completely, from a state and the copy of what was observed before it.
+/// Out (they run as before, alone): `[[poke]]`, `inject_*_at`, `input_at`,
+/// an `at_symbol` checkpoint (with `hit`, `until_if`) — the run is keyed on
+/// a routine's arrivals, which a state does not count; a `steps` bound;
+/// `srm_in` / `srm_out` — a battery file is a dependency of its own;
+/// `[asserts.trace]` — a capped ring, whose count could not be added up;
+/// `input2`, `mouse`, `superscope` (also in a checkpoint) — only the first
+/// joypad's events are carried; an unreadable ROM or an invalid manifest,
+/// which `run_one` reports.
+fn shape_of(
+    index: usize,
+    path: &Path,
+    rom_hashes: &mut std::collections::HashMap<PathBuf, Option<u64>>,
+) -> Option<Shape> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let m: Manifest = toml::from_str(&text).ok()?;
+    let leg_free = |input2: &Option<String>, mouse: &Option<String>, scope: &Option<String>| {
+        input2.is_none() && mouse.is_none() && scope.is_none()
+    };
+    if !m.poke.is_empty()
+        || m.inject_nmi_at.is_some()
+        || m.inject_irq_at.is_some()
+        || m.input_at.is_some()
+        || m.steps.is_some()
+        || m.srm_in.is_some()
+        || m.srm_out.is_some()
+        || !m.asserts.trace.is_empty()
+        || !leg_free(&m.input2, &m.mouse, &m.superscope)
+        || m.checkpoint.iter().any(|c| {
+            c.at_symbol.is_some()
+                || c.hit.is_some()
+                || c.until_if.is_some()
+                || c.at_frame.is_none()
+                || !leg_free(&c.input2, &c.mouse, &c.superscope)
+        })
+    {
+        return None;
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let rom = dir.join(&m.rom);
+    let rom_hash = (*rom_hashes.entry(rom.clone()).or_insert_with(|| {
+        let bytes = std::fs::read(&rom).ok()?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&bytes, &mut h);
+        Some(std::hash::Hasher::finish(&h))
+    }))?;
+    let script = build_script(&m, dir).ok()?;
+    let events = script
+        .events()
+        .iter()
+        .map(|&(frame, ev)| match ev {
+            luna_api::InputEvent::Pad { port: 0, mask } => Some((frame, mask)),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let last_checkpoint = m.checkpoint.iter().filter_map(|c| c.at_frame).max();
+    let last = m.frames.unwrap_or(0).max(last_checkpoint.unwrap_or(0));
+    let first_read = m
+        .checkpoint
+        .iter()
+        .filter_map(|c| c.at_frame)
+        .min()
+        .unwrap_or(last)
+        .min(last);
+    let key = format!(
+        "{rom_hash:016x}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        m.sym.as_ref().map(|s| dir.join(s)),
+        m.force_mapper,
+        m.region,
+        m.power_on,
+        m.seed,
+        m.firmware,
+        m.port1,
+        m.port2,
+        m.render,
+    );
+    Some(Shape {
+        index,
+        key,
+        events,
+        first_read,
+        last,
+        needs_dma: m.asserts.dma.is_some(),
+        needs_audio: m.asserts.audio_rms_min.is_some(),
+    })
+}
+
+/// The first frame at which two event lists differ: where one has an event
+/// the other has not, or another one. `None` when they are the same.
+fn divergence(a: &[(u64, u16)], b: &[(u64, u16)]) -> Option<u64> {
+    let n = a.len().min(b.len());
+    for k in 0..n {
+        if a[k] != b[k] {
+            return Some(a[k].0.min(b[k].0));
+        }
+    }
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Less => Some(b[n].0),
+        std::cmp::Ordering::Greater => Some(a[n].0),
+    }
+}
+
+/// The frame boundary at which `from` can hand its machine to `to`: the
+/// events of both are the same before it, `to` reads nothing before it
+/// (the picture it reads at frame `c` needs the frame `c - 1` to `c` played
+/// by `to` itself), and `from` runs that far. `from_start` is the frame
+/// `from` itself resumed from: a state cannot be taken before it. `None`
+/// when too few frames would be saved.
+fn cut(from: &Shape, to: &Shape, from_start: u64) -> Option<u64> {
+    let p = divergence(&from.events, &to.events)
+        .unwrap_or(u64::MAX)
+        .min(to.first_read.checked_sub(1)?)
+        .min(from.last);
+    (p >= MIN_SHARED_FRAMES && p >= from_start).then_some(p)
+}
+
+/// Manifests that run one after another, and for each but the last the
+/// frame at which it takes the state its successor resumes from.
+#[derive(Debug, PartialEq, Eq)]
+struct Group {
+    members: Vec<usize>,
+    cuts: Vec<Option<u64>>,
+    /// Some member asserts the DMA tally / the pooled audio: all pool them,
+    /// so that the state carries them to the one that does.
+    pool_dma: bool,
+    pool_audio: bool,
+}
+
+impl Group {
+    fn alone(members: Vec<usize>) -> Self {
+        Self {
+            cuts: vec![None; members.len()],
+            members,
+            pool_dma: false,
+            pool_audio: false,
+        }
+    }
+}
+
+/// Order the manifests of one key by their events and cut the chain where
+/// no state can be handed on: the groups that come out, each a chain whose
+/// every link but the last carries a cut.
+fn chains(mut shapes: Vec<Shape>) -> Vec<Group> {
+    shapes.sort_by(|a, b| (&a.events, a.index).cmp(&(&b.events, b.index)));
+    let mut groups: Vec<Group> = Vec::new();
+    let mut open: Option<(Vec<&Shape>, Vec<Option<u64>>)> = None;
+    let mut start = 0u64;
+    let flush = |run: (Vec<&Shape>, Vec<Option<u64>>), groups: &mut Vec<Group>| {
+        let (members, mut cuts) = run;
+        cuts.push(None);
+        groups.push(Group {
+            pool_dma: members.iter().any(|m| m.needs_dma),
+            pool_audio: members.iter().any(|m| m.needs_audio),
+            members: members.iter().map(|m| m.index).collect(),
+            cuts,
+        });
+    };
+    for shape in &shapes {
+        let Some((members, cuts)) = open.as_mut() else {
+            open = Some((vec![shape], Vec::new()));
+            start = 0;
+            continue;
+        };
+        let last = members[members.len() - 1];
+        if let Some(p) = cut(last, shape, start) {
+            cuts.push(Some(p));
+            members.push(shape);
+            start = p;
+        } else {
+            let done = open.take().expect("open");
+            flush(done, &mut groups);
+            open = Some((vec![shape], Vec::new()));
+            start = 0;
+        }
+    }
+    if let Some(done) = open {
+        flush(done, &mut groups);
+    }
+    groups
+}
+
+/// The groups to run: the manifests chained through a battery file
+/// ([`srm_groups`]) and, with `share`, the others that start from the same
+/// machine and keep the same input for a while ([`chains`]). Groups are in
+/// the order of their first manifest.
+fn plan_groups(manifests: &[PathBuf], share: bool) -> Vec<Group> {
+    let srm = srm_groups(manifests);
+    if !share {
+        return srm.into_iter().map(Group::alone).collect();
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut by_key: BTreeMap<String, Vec<Shape>> = BTreeMap::new();
+    let mut rom_hashes = std::collections::HashMap::new();
+    for members in srm {
+        match members[..] {
+            [i] => match shape_of(i, &manifests[i], &mut rom_hashes) {
+                Some(shape) => by_key.entry(shape.key.clone()).or_default().push(shape),
+                None => groups.push(Group::alone(members)),
+            },
+            _ => groups.push(Group::alone(members)),
+        }
+    }
+    for (_, shapes) in by_key {
+        groups.extend(chains(shapes));
+    }
+    // The order a serial run takes them in, and workers take them in.
+    groups.sort_by_key(|g| g.members.iter().copied().min());
+    groups
+}
+
 fn collect_tomls(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -996,7 +1343,7 @@ fn collect_tomls(dir: &Path, out: &mut Vec<PathBuf>) {
 /// What `[asserts.dma]` needs from the DMA trace, folded frame by frame so
 /// no event is stored: a run of any length fits (`OpenSNES` 2026-09-29, a
 /// 200-frame Super FX run hit the old one-million-event cap).
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct DmaTally {
     /// VRAM data-port bytes written during active display.
     unsafe_writes: u64,
@@ -1061,9 +1408,136 @@ impl Pooled {
     }
 }
 
+/// The unified event stream of a manifest (issue #212): joypad + mouse +
+/// scope entries from the top level and every checkpoint, frame-sorted.
+/// `@file` specs resolve relative to the manifest directory.
+fn build_script(m: &Manifest, dir: &Path) -> Result<luna_api::InputScript, String> {
+    // Input scripts resolve `@file` relative to the manifest directory.
+    let resolve = |spec: &str| match spec.strip_prefix('@') {
+        Some(rel) => format!("@{}", dir.join(rel).display()),
+        None => spec.to_string(),
+    };
+    let mut script = luna_api::InputScript::new();
+    {
+        let mut add_leg = |input: &Option<String>,
+                           input2: &Option<String>,
+                           mouse: &Option<String>,
+                           scope: &Option<String>|
+         -> Result<(), String> {
+            for (spec, port) in [(input, 0u8), (input2, 1)] {
+                if let Some(spec) = spec {
+                    add_pad_events(&mut script, &resolve(spec), port, m.input_at.is_some())
+                        .map_err(|e| format!("input script: {e}"))?;
+                }
+            }
+            if let Some(spec) = mouse {
+                script
+                    .add_mouse(spec)
+                    .map_err(|e| format!("mouse script: {e}"))?;
+            }
+            if let Some(spec) = scope {
+                script
+                    .add_scope(spec)
+                    .map_err(|e| format!("superscope script: {e}"))?;
+            }
+            Ok(())
+        };
+        add_leg(&m.input, &m.input2, &m.mouse, &m.superscope)?;
+        for cp in &m.checkpoint {
+            add_leg(&cp.input, &cp.input2, &cp.mouse, &cp.superscope)?;
+        }
+    }
+    Ok(script)
+}
+
+/// What a run hands to the next one of its prefix-sharing chain: the
+/// machine at a frame boundary, and the copy of every observer that
+/// accumulates from frame 0 and is not in a save-state (the proof:
+/// `luna-api/tests/state_resume_observers.rs`).
+#[derive(Clone)]
+struct Resume {
+    /// The frame boundary the state was taken on, before the input events
+    /// due at that frame.
+    frame: u64,
+    /// The save-state blob.
+    blob: Vec<u8>,
+    /// Instructions the run had consumed.
+    spent: u64,
+    /// `WDM` hits and `$21FC` bytes drained so far.
+    wdm: Vec<(u32, u8)>,
+    nocash: Vec<u8>,
+    /// The pooled audio and the DMA tally, when the chain pools them.
+    audio: Option<Vec<(i16, i16)>>,
+    dma: Option<DmaTally>,
+}
+
+/// How a run is linked to the others of its chain; `Link::default()` is a
+/// run alone, exactly as `luna test --no-share` runs every manifest.
+#[derive(Default)]
+struct Link {
+    /// Resume from this state instead of power-on.
+    resume: Option<Resume>,
+    /// Take a state for the next run at this frame boundary.
+    snapshot_at: Option<u64>,
+    /// The chain pools the DMA tally / the audio for the runs that assert
+    /// them, so a run that does not itself still carries them along.
+    pool_dma: bool,
+    pool_audio: bool,
+    /// Output: the state taken for the next run.
+    taken: Option<Resume>,
+    /// Output: the frame this run resumed from.
+    resumed_from: Option<u64>,
+}
+
+/// The observers a run keeps from frame 0 outside the machine, and the
+/// state it takes for the next run of its chain.
+struct Tap {
+    /// Take the state when this frame boundary is reached.
+    at: Option<u64>,
+    taken: Option<Resume>,
+    /// What the logs held before the last drain (the machine's logs only
+    /// hold what came after).
+    wdm: Vec<(u32, u8)>,
+    nocash: Vec<u8>,
+}
+
+impl Tap {
+    /// Take the state of `em`, now at boundary `frame`: drain every
+    /// observer into the copy a later run starts from.
+    fn capture(
+        &mut self,
+        em: &mut luna_api::Emulator,
+        frame: u64,
+        spent: u64,
+        pooled: &mut Pooled,
+    ) -> Result<(), String> {
+        pooled.drain(em)?;
+        self.wdm
+            .extend(em.take_wdm_log().map_err(|e| e.to_string())?);
+        self.nocash
+            .extend(em.take_nocash_log().map_err(|e| e.to_string())?);
+        let blob = em.save_state().map_err(|e| e.to_string())?;
+        self.taken = Some(Resume {
+            frame,
+            blob,
+            spent,
+            wdm: self.wdm.clone(),
+            nocash: self.nocash.clone(),
+            audio: pooled.audio.clone(),
+            dma: pooled.dma.clone(),
+        });
+        Ok(())
+    }
+}
+
 /// Run one manifest. `Err` = manifest/setup problem (exit 2 at the top
 /// level); assert failures land in the returned outcome.
 fn run_one(path: &Path, render_all: bool) -> Result<TestOutcome, String> {
+    run_linked(path, render_all, &mut Link::default())
+}
+
+/// [`run_one`] as a link of a prefix-sharing chain (see [`Link`]).
+fn run_linked(path: &Path, render_all: bool, link: &mut Link) -> Result<TestOutcome, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("reading manifest: {e}"))?;
     let m: Manifest = toml::from_str(&text).map_err(|e| parse_error(&e))?;
     // Checked here rather than left to the ROM loader, whose message names
@@ -1185,43 +1659,7 @@ fn run_one(path: &Path, render_all: bool) -> Result<TestOutcome, String> {
         }
     }
 
-    // Input scripts resolve `@file` relative to the manifest directory.
-    let resolve = |spec: &str| match spec.strip_prefix('@') {
-        Some(rel) => format!("@{}", dir.join(rel).display()),
-        None => spec.to_string(),
-    };
-    // The unified event stream (issue #212): joypad + mouse + scope
-    // entries from the top level and every checkpoint, frame-sorted.
-    let mut script = luna_api::InputScript::new();
-    {
-        let mut add_leg = |input: &Option<String>,
-                           input2: &Option<String>,
-                           mouse: &Option<String>,
-                           scope: &Option<String>|
-         -> Result<(), String> {
-            for (spec, port) in [(input, 0u8), (input2, 1)] {
-                if let Some(spec) = spec {
-                    add_pad_events(&mut script, &resolve(spec), port, m.input_at.is_some())
-                        .map_err(|e| format!("input script: {e}"))?;
-                }
-            }
-            if let Some(spec) = mouse {
-                script
-                    .add_mouse(spec)
-                    .map_err(|e| format!("mouse script: {e}"))?;
-            }
-            if let Some(spec) = scope {
-                script
-                    .add_scope(spec)
-                    .map_err(|e| format!("superscope script: {e}"))?;
-            }
-            Ok(())
-        };
-        add_leg(&m.input, &m.input2, &m.mouse, &m.superscope)?;
-        for cp in &m.checkpoint {
-            add_leg(&cp.input, &cp.input2, &cp.mouse, &cp.superscope)?;
-        }
-    }
+    let mut script = build_script(&m, dir)?;
     let (mouse_used, scope_used) = (script.uses_mouse(), script.uses_scope());
 
     let mut em = luna_api::Emulator::new();
@@ -1261,7 +1699,7 @@ fn run_one(path: &Path, render_all: bool) -> Result<TestOutcome, String> {
         em.load_sram(&data).map_err(|e| e.to_string())?;
     }
     // DMA-discipline ceilings need the DMA trace (issue #212).
-    if m.asserts.dma.is_some() {
+    if m.asserts.dma.is_some() || link.pool_dma {
         em.enable_dma_trace(DMA_TRACE_CAP)
             .map_err(|e| e.to_string())?;
     }
@@ -1418,9 +1856,49 @@ fn run_one(path: &Path, render_all: bool) -> Result<TestOutcome, String> {
     // drain only ever sees the boot silence (issue #211). Drain after
     // every stepping leg instead and pool the stream.
     let mut pooled = Pooled {
-        audio: m.asserts.audio_rms_min.is_some().then(Vec::new),
-        dma: m.asserts.dma.is_some().then(DmaTally::default),
+        audio: (m.asserts.audio_rms_min.is_some() || link.pool_audio).then(Vec::new),
+        dma: (m.asserts.dma.is_some() || link.pool_dma).then(DmaTally::default),
     };
+    // A run that resumes from the state its chain predecessor took: the
+    // machine, then every observer as the predecessor had it at that
+    // frame. Only a manifest with no routine to watch is ever linked.
+    let mut tap = Tap {
+        at: link.snapshot_at.filter(|_| !by_symbol),
+        taken: None,
+        wdm: Vec::new(),
+        nocash: Vec::new(),
+    };
+    if let Some(r) = link.resume.take().filter(|_| !by_symbol)
+        && r.audio.is_some() == pooled.audio.is_some()
+        && r.dma.is_some() == pooled.dma.is_some()
+        && r.spent <= total_budget
+        && em.load_state(&r.blob).is_ok()
+    {
+        // `load_state` drops every observer: enable them again, as above.
+        let _ = em.enable_wdm_log();
+        let _ = em.enable_nocash_log();
+        if pooled.dma.is_some() {
+            em.enable_dma_trace(DMA_TRACE_CAP)
+                .map_err(|e| e.to_string())?;
+        }
+        // The loaded machine keeps the picture switch of the fresh one.
+        plan.sync(&mut em);
+        spent = r.spent;
+        // The events before the state's frame are in the machine.
+        let mut rest = luna_api::InputScript::new();
+        rest.extend(script.events().iter().filter(|e| e.0 >= r.frame).copied());
+        script = rest;
+        pooled.audio.clone_from(&r.audio);
+        pooled.dma.clone_from(&r.dma);
+        tap.wdm.clone_from(&r.wdm);
+        tap.nocash.clone_from(&r.nocash);
+        link.resumed_from = Some(r.frame);
+        if tap.at == Some(r.frame) {
+            // The next run starts where this one did.
+            tap.taken = Some(r);
+            tap.at = None;
+        }
+    }
     // Advance to `frame`, draining the audio ring often enough that it
     // can never overflow between drains (one frame ≈ 533 samples vs the
     // 16384-sample ring): frame-at-a-time when pooling, one bounded call
@@ -1466,11 +1944,11 @@ fn run_one(path: &Path, render_all: bool) -> Result<TestOutcome, String> {
     };
     // Chase each due event's frame and apply it on arrival; an event the
     // budget never reaches does not fire (the luna-api rule, issue #126).
-    let drive_to = |em: &mut luna_api::Emulator,
-                    target_frame: u64,
-                    spent: &mut u64,
-                    script: &mut luna_api::InputScript,
-                    pooled: &mut Pooled|
+    let drive_plain = |em: &mut luna_api::Emulator,
+                       target_frame: u64,
+                       spent: &mut u64,
+                       script: &mut luna_api::InputScript,
+                       pooled: &mut Pooled|
      -> Result<(), String> {
         while let Some(frame) = script.next_frame().filter(|&f| f <= target_frame) {
             advance(em, frame, spent, pooled)?;
@@ -1482,13 +1960,44 @@ fn run_one(path: &Path, render_all: bool) -> Result<TestOutcome, String> {
         }
         advance(em, target_frame, spent, pooled)
     };
+    // `drive_plain`, taking the state for the next run of the chain when
+    // the boundary it waits for is crossed: the machine stands on frame
+    // `at`, the events of the frames before it applied, those due at `at`
+    // not yet.
+    let drive_to = |em: &mut luna_api::Emulator,
+                    target_frame: u64,
+                    spent: &mut u64,
+                    script: &mut luna_api::InputScript,
+                    pooled: &mut Pooled,
+                    tap: &mut Tap|
+     -> Result<(), String> {
+        if let Some(at) = tap.at {
+            let cur = em.frame_count().map_err(|e| e.to_string())?;
+            if cur < at && at <= target_frame {
+                tap.at = None;
+                drive_plain(em, at - 1, spent, script, pooled)?;
+                advance(em, at, spent, pooled)?;
+                if em.frame_count().map_err(|e| e.to_string())? == at {
+                    tap.capture(em, at, *spent, pooled)?;
+                }
+            }
+        }
+        drive_plain(em, target_frame, spent, script, pooled)
+    };
 
     // Checkpoints in order, then the final bound.
     for (i, cp) in m.checkpoint.iter().enumerate() {
         let label = if !by_symbol {
             // No routine to watch: the frame-bounded driver, as ever.
             let frame = cp.at_frame.unwrap_or(0);
-            drive_to(&mut em, frame, &mut spent, &mut script, &mut pooled)?;
+            drive_to(
+                &mut em,
+                frame,
+                &mut spent,
+                &mut script,
+                &mut pooled,
+                &mut tap,
+            )?;
             format!("checkpoint@{frame}")
         } else if let (Some(sym), Some(pc)) = (&cp.at_symbol, cp_pc[i]) {
             let hit = cp.hit.unwrap_or(1);
@@ -1634,11 +2143,25 @@ fn run_one(path: &Path, render_all: bool) -> Result<TestOutcome, String> {
             )?;
         }
         Some(Bound::Frames(_)) | None => {
-            drive_to(&mut em, final_frame, &mut spent, &mut script, &mut pooled)?;
+            drive_to(
+                &mut em,
+                final_frame,
+                &mut spent,
+                &mut script,
+                &mut pooled,
+                &mut tap,
+            )?;
         }
         Some(Bound::Steps(s)) => {
             // No checkpoints (validated above): input entries then the rest.
-            drive_to(&mut em, u64::MAX, &mut spent, &mut script, &mut pooled)?;
+            drive_to(
+                &mut em,
+                u64::MAX,
+                &mut spent,
+                &mut script,
+                &mut pooled,
+                &mut tap,
+            )?;
             // Chunked so the 512 ms audio ring can never overflow
             // between drains (issue #211).
             let mut left = s.saturating_sub(spent);
@@ -1693,7 +2216,8 @@ fn run_one(path: &Path, render_all: bool) -> Result<TestOutcome, String> {
 
     // ---- Final asserts ----
     if m.asserts.wdm_empty == Some(true) {
-        let hits = em.take_wdm_log().map_err(|e| e.to_string())?;
+        let mut hits = std::mem::take(&mut tap.wdm);
+        hits.extend(em.take_wdm_log().map_err(|e| e.to_string())?);
         if !hits.is_empty() {
             let (pc, operand) = hits[0];
             failures.push(format!(
@@ -1703,8 +2227,9 @@ fn run_one(path: &Path, render_all: bool) -> Result<TestOutcome, String> {
         }
     }
     if let Some(needle) = &m.asserts.nocash_contains {
-        let text =
-            String::from_utf8_lossy(&em.take_nocash_log().map_err(|e| e.to_string())?).into_owned();
+        let mut log = std::mem::take(&mut tap.nocash);
+        log.extend(em.take_nocash_log().map_err(|e| e.to_string())?);
+        let text = String::from_utf8_lossy(&log).into_owned();
         if !text.contains(needle) {
             failures.push(format!(
                 "nocash_contains: `{needle}` not found in TTY output ({} bytes captured)",
@@ -1918,6 +2443,7 @@ fn run_one(path: &Path, render_all: bool) -> Result<TestOutcome, String> {
         }
     }
 
+    link.taken = tap.taken.take();
     Ok(TestOutcome {
         name,
         path: path.to_path_buf(),
@@ -3211,6 +3737,162 @@ mod tests {
             1,
             "serial stops at the first; the others are not run"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn shape(index: usize, events: &[(u64, u16)], first_read: u64, last: u64) -> super::Shape {
+        super::Shape {
+            index,
+            key: "k".into(),
+            events: events.to_vec(),
+            first_read,
+            last,
+            needs_dma: false,
+            needs_audio: false,
+        }
+    }
+
+    /// Where two input lists part, and the frame a state can be handed on.
+    #[test]
+    fn the_cut_is_where_the_inputs_part_or_the_reading_starts() {
+        use super::{cut, divergence};
+        let a = [(20, 0x1000), (26, 0), (90, 0x8000)];
+        // The same list never parts.
+        assert_eq!(divergence(&a, &a), None);
+        // One is the beginning of the other: it parts at the extra event.
+        assert_eq!(divergence(&a[..2], &a), Some(90));
+        assert_eq!(divergence(&a, &a[..2]), Some(90));
+        // A different mask, a different frame: the earlier of the two.
+        assert_eq!(divergence(&a, &[(20, 0x1000), (26, 1)]), Some(26));
+        assert_eq!(divergence(&a, &[(20, 0x1000), (30, 0)]), Some(26));
+        // Parting at frame 0: nothing shared.
+        assert_eq!(divergence(&a, &[(0, 1)]), Some(0));
+        assert_eq!(
+            cut(&shape(0, &a, 100, 100), &shape(1, &[(0, 1)], 100, 100), 0),
+            None
+        );
+        // They part at 90, the reading starts at 100: the state is at 90.
+        let b = [(20, 0x1000), (26, 0), (90, 0x4000)];
+        assert_eq!(
+            cut(&shape(0, &a, 120, 120), &shape(1, &b, 100, 120), 0),
+            Some(90)
+        );
+        // Identical inputs: up to the frame before the first read.
+        assert_eq!(
+            cut(&shape(0, &a, 120, 120), &shape(1, &a, 100, 120), 0),
+            Some(99)
+        );
+        // A checkpoint at frame 1 reads before any state is worth taking;
+        // at frame 0 the picture is the machine at power-on.
+        assert_eq!(cut(&shape(0, &a, 120, 120), &shape(1, &a, 1, 120), 0), None);
+        assert_eq!(cut(&shape(0, &a, 120, 120), &shape(1, &a, 0, 120), 0), None);
+        // The leader's run ends first: the state is taken where it ends.
+        assert_eq!(
+            cut(&shape(0, &a, 50, 50), &shape(1, &a, 100, 120), 0),
+            Some(50)
+        );
+        // A leader that resumed at 60 cannot take a state at 40.
+        assert_eq!(
+            cut(&shape(0, &a, 120, 120), &shape(1, &b, 100, 120), 95),
+            None
+        );
+        // Inputs after the first checkpoint do not matter to the cut.
+        let c = [(20, 0x1000), (26, 0), (150, 0x4000)];
+        assert_eq!(
+            cut(&shape(0, &a, 120, 160), &shape(1, &c, 40, 160), 0),
+            Some(39)
+        );
+    }
+
+    /// The chain orders manifests by their inputs, cuts it where no state
+    /// can be handed on, and keeps every manifest exactly once.
+    #[test]
+    fn manifests_are_chained_by_their_inputs() {
+        use super::{Group, chains};
+        let x = [(20, 0x1000), (26, 0)];
+        let y = [(20, 0x1000), (26, 0), (70, 0x8000)];
+        let z = [(20, 0x1000), (26, 0), (90, 0x4000)];
+        let w = [(5, 0x0100)];
+        let groups = chains(vec![
+            shape(0, &z, 150, 150),
+            shape(1, &w, 150, 150),
+            shape(2, &x, 150, 150),
+            shape(3, &y, 150, 150),
+        ]);
+        // w sorts first and parts from x at frame 5: a state at 5.
+        // x -> y at 70, y -> z at 70 (they part at 70).
+        assert_eq!(
+            groups,
+            vec![Group {
+                members: vec![1, 2, 3, 0],
+                cuts: vec![Some(5), Some(70), Some(70), None],
+                pool_dma: false,
+                pool_audio: false,
+            }]
+        );
+        // The member that resumed at 70 cannot hand a state on at 5: the
+        // chain is cut where it would have to.
+        let early = [(2, 0x0100)];
+        let groups = chains(vec![
+            shape(0, &x, 150, 150),
+            shape(1, &y, 150, 150),
+            shape(2, &early, 150, 150),
+        ]);
+        assert_eq!(groups.iter().map(|g| g.members.len()).sum::<usize>(), 3);
+        assert!(groups.iter().all(|g| g.cuts.len() == g.members.len()));
+    }
+
+    /// What may share, and what always runs alone.
+    #[test]
+    fn only_a_manifest_the_state_can_speak_for_shares() {
+        let dir = std::env::temp_dir().join(format!("luna-share-shape-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x.sfc"), b"rom").unwrap();
+        let eligible = "rom = \"x.sfc\"\nframes = 100\ninput = \"20:0x1000\"\n";
+        let alone = [
+            "[[poke]]\nat_symbol = \"00:8000\"\n[poke.values]\n\"00:0010\" = 1\n",
+            "inject_nmi_at = \"00:8000\"\n",
+            "input_at = \"00:8000\"\n",
+            "input2 = \"20:0x1000\"\n",
+            "mouse = \"20:1,1,0\"\n",
+            "srm_out = \"a.srm\"\n",
+            "[asserts.trace.dma]\nmin = 1\n",
+            "[[checkpoint]]\nat_symbol = \"00:8000\"\n",
+        ];
+        let mut hashes = std::collections::HashMap::new();
+        let ok = dir.join("ok.toml");
+        std::fs::write(&ok, eligible).unwrap();
+        let shape = super::shape_of(0, &ok, &mut hashes).expect("eligible");
+        assert_eq!((shape.first_read, shape.last), (100, 100));
+        assert_eq!(shape.events, vec![(20, 0x1000)]);
+        for (i, extra) in alone.iter().enumerate() {
+            // Tables go last in a manifest, keys first.
+            let body = if extra.starts_with('[') {
+                format!("{eligible}{extra}")
+            } else {
+                format!("{extra}{eligible}")
+            };
+            let path = dir.join(format!("a{i}.toml"));
+            std::fs::write(&path, body).unwrap();
+            assert!(super::shape_of(i, &path, &mut hashes).is_none(), "{extra}");
+        }
+        // `steps` bounds a run in instructions; a missing ROM is for `run_one`.
+        let steps = dir.join("steps.toml");
+        std::fs::write(&steps, "rom = \"x.sfc\"\nsteps = 10\n").unwrap();
+        assert!(super::shape_of(0, &steps, &mut hashes).is_none());
+        let missing = dir.join("missing.toml");
+        std::fs::write(&missing, "rom = \"nope.sfc\"\nframes = 10\n").unwrap();
+        assert!(super::shape_of(0, &missing, &mut hashes).is_none());
+        // The ROM's bytes, not its name, make two manifests the same machine.
+        std::fs::write(dir.join("y.sfc"), b"rom").unwrap();
+        std::fs::write(dir.join("z.sfc"), b"other").unwrap();
+        let mut key = |rom: &str| {
+            let path = dir.join(format!("k-{rom}.toml"));
+            std::fs::write(&path, format!("rom = \"{rom}\"\nframes = 10\n")).unwrap();
+            super::shape_of(0, &path, &mut hashes).unwrap().key
+        };
+        assert_eq!(key("x.sfc"), key("y.sfc"));
+        assert_ne!(key("x.sfc"), key("z.sfc"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

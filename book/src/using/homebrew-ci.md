@@ -13,7 +13,7 @@ surface the GUI and MCP use, with the CLI's exit-code contract:
 | `2` | Manifest / usage error (bad TOML, missing ROM, no manifests found). |
 
 ```
-luna test [PATHS...] [--update] [--only SUBSTR] [--report json] [--jobs N] [--render-all]
+luna test [PATHS...] [--update] [--only SUBSTR] [--report json] [--jobs N] [--render-all] [--no-share]
 ```
 
 `PATHS` are manifest files, or directories scanned recursively for
@@ -67,6 +67,41 @@ a doubt, or to compare), and `render = false` keeps its own meaning:
 
 ```bash
 luna test --render-all tests/
+```
+
+**Manifests that begin the same share their beginning.** A suite often holds
+many manifests of one ROM that press the same buttons for a while and part
+later (a variant per ending, a checkpoint here, another there). `luna test`
+orders such manifests by their input, runs them one after another, and lets
+each resume from the machine state the one before took at the frame where
+the two parts: the frames they have in common are played once. What a
+whole-run assert counts from frame 0 goes with the state: the `WDM` hits,
+the `$21FC` text, the DMA tally (`[asserts.dma]`), the pooled audio
+(`audio_rms_min`), the instruction budget, the input already applied. The
+`PASS` / `FAIL` lines, the failure messages, the measured hashes,
+`--report json` and the exit code are byte for byte those of a run without
+it, whatever `--jobs`; only the time differs, and one line on stderr says
+what was shared:
+
+```text
+prefix sharing: 110 manifest(s) resumed from a shared state, 417741 frame(s) not replayed, 65 manifest(s) alone
+```
+
+Two manifests share when they start from the same machine (the ROM's bytes,
+`force_mapper`, `region`, `power_on` and `seed`, `firmware`, `sym`, `port1`
+and `port2`, `render`) and the state can speak for the first: it is taken
+before any frame the second manifest reads (the picture of an `at_frame`
+checkpoint needs the frame before it played by the manifest itself) and
+before their input parts. The line is not printed when nothing was shared.
+A manifest alone, as before, is one with a `[[poke]]`, `inject_nmi_at` /
+`inject_irq_at`, `input_at`, an `at_symbol` checkpoint (`until_if`, `hit`),
+a `steps` bound, `srm_in` / `srm_out`, `[asserts.trace]`, or `input2`,
+`mouse` or `superscope` (also in a checkpoint). **`--no-share`** runs every
+manifest from power-on on its own, as before sharing existed (to check a
+doubt, or to time it):
+
+```bash
+luna test --no-share tests/
 ```
 
 **A power-cycle pair keeps its order.** A manifest whose `srm_in` is another
