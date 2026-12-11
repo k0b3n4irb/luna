@@ -85,6 +85,7 @@ pub mod race_sweep;
 pub mod strict;
 pub mod symbols;
 pub mod ticks;
+pub mod ticks_arrivals;
 pub mod ticks_compare;
 pub mod ticks_intervals;
 mod trace_arm;
@@ -120,6 +121,9 @@ pub use ticks::{
     TICK_RECORD_VERSION, TickInput, TickInputTable, TickOutcome, TickPoint, TickPoke, TickPokeOn,
     TickRecordOptions, TickResume, TickShots, TickSpec, TickStart, TickZone, check_tick_condition,
     tick_record_schema, write_wav,
+};
+pub use ticks_arrivals::{
+    ARRIVALS_FORMAT, ArrivalsStart, ArrivalsUntil, TickArrivals, arrivals_path,
 };
 pub use ticks_compare::{
     CompareEnd, CompareOptions, CompareSide, FirstDivergence, TickComparison, UnpairedTick,

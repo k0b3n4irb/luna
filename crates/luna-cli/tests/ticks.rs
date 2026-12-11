@@ -956,6 +956,9 @@ fn a_resumed_record_refuses_what_a_state_cannot_say() {
         &["--save-state-at", "3", state.to_str().unwrap()],
     );
     assert!(out.status.success(), "{}", text(&out));
+    // A state from before the arrivals file: the refusals below are the
+    // ones of a state that carries no history.
+    std::fs::remove_file(dir.join("t3.luna.arrivals")).expect("the arrivals file is written");
     std::fs::write(dir.join("pad.txt"), "2:0x1000\n").unwrap();
     let resume = |spec: &str| {
         let (out, lines) = ticks(
@@ -1007,6 +1010,14 @@ fn a_resumed_record_refuses_what_a_state_cannot_say() {
         ),
         "on an arrival",
     );
+    // The refusal says how to get the counts.
+    refused(
+        &format!(
+            "{BASE}ticks = 6\n[[poke]]\non = {{ symbol = \"tick\", hit = 2 }}\nat = \"half_b\"\n\
+             bytes = \"01\"\n[[zone]]\nname = \"a\"\nat = \"half_a\"\nlength = 1\n"
+        ),
+        ".arrivals",
+    );
     // `until.hit` > 1 likewise.
     refused(
         &format!(
@@ -1027,6 +1038,53 @@ fn a_resumed_record_refuses_what_a_state_cannot_say() {
         &["--load-state", state.to_str().unwrap(), "--first-tick", "3"],
     );
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+}
+
+/// With the arrivals file beside the state, what a state alone cannot say
+/// resumes: a poke on an arrival, `until.hit`, `tick.if`, an input on the
+/// tick routine under `tick.if`; the first tick is the file's.
+#[test]
+fn a_state_with_its_arrivals_resumes_what_needs_them() {
+    let dir = fresh_dir("resume_arrivals");
+    std::fs::write(dir.join("pad.txt"), "2:0x1000\n4:0\n6:0x0080\n").unwrap();
+    let spec = "format = 1\ntick = { symbol = \"tick\", if = \"[half_a] != 3\" }\nticks = 12\n\
+        input = \"pad.txt\"\nuntil = { symbol = \"tick_end\", hit = 8 }\n\
+        [[poke]]\non = { symbol = \"tick\", hit = 6 }\nat = \"half_b\"\nbytes = \"40\"\n\
+        [[poke]]\non = { symbol = \"tick_end\", hit = 4 }\nat = \"half_a\"\nbytes = \"20\"\n\
+        [[zone]]\nname = \"halves\"\nat = \"half_a\"\nlength = 2\n";
+    let (out, full) = ticks(&dir, spec, &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    for n in [3usize, 5, 7] {
+        let state = dir.join(format!("t{n}.luna"));
+        let (out, saved) = ticks(
+            &dir,
+            spec,
+            &["--save-state-at", &n.to_string(), state.to_str().unwrap()],
+        );
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(saved, full, "saving changes the record");
+        let side: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(format!("t{n}.luna.arrivals"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(side["format"], 1);
+        assert_eq!(side["tick"], n);
+        // No `--first-tick`: the arrivals file says it.
+        let (out, resumed) = ticks(&dir, spec, &["--load-state", state.to_str().unwrap()]);
+        assert!(out.status.success(), "tick {n}: {}", text(&out));
+        assert_eq!(resumed[1..], full[n..], "resumed at tick {n}");
+        // A count edited in the file (`until` three arrivals ahead) shows.
+        let path = dir.join(format!("t{n}.luna.arrivals"));
+        let mut edited = side.clone();
+        let v = edited["until"]["matches"].as_u64().unwrap();
+        edited["until"]["matches"] = (v + 3).into();
+        std::fs::write(&path, edited.to_string()).unwrap();
+        let (out, bad) = ticks(&dir, spec, &["--load-state", state.to_str().unwrap()]);
+        assert!(
+            bad.len() < 2 || bad[1..] != full[n..] || !out.status.success(),
+            "tick {n}: an edited count changes nothing"
+        );
+    }
 }
 
 #[test]

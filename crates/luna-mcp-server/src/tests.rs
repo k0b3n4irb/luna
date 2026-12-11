@@ -2224,6 +2224,7 @@ async fn server_record_ticks_returns_the_record() {
             save_state_at: None,
             save_state_file: None,
             resume_first_tick: None,
+            resume_arrivals_file: None,
         }))
         .await
         .unwrap()
@@ -2254,6 +2255,7 @@ async fn server_record_ticks_returns_the_record() {
             save_state_at: None,
             save_state_file: None,
             resume_first_tick: None,
+            resume_arrivals_file: None,
         }))
         .await
     else {
@@ -2287,6 +2289,7 @@ async fn server_record_ticks_returns_the_record() {
             save_state_at: None,
             save_state_file: None,
             resume_first_tick: None,
+            resume_arrivals_file: None,
         }))
         .await
         .unwrap()
@@ -2309,6 +2312,7 @@ async fn server_record_ticks_returns_the_record() {
             save_state_at: None,
             save_state_file: None,
             resume_first_tick: None,
+            resume_arrivals_file: None,
         }))
         .await
     else {

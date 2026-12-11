@@ -1494,7 +1494,11 @@ enum Command {
         /// --load-state` and the GUI slots) at the Nth tick, at the point
         /// of its line: just before the tick routine's first instruction.
         /// The record is byte for byte the same with or without it. Resume
-        /// it with `--load-state FILE --first-tick N`.
+        /// it with `--load-state FILE --first-tick N`. Beside the state it
+        /// writes `FILE.arrivals`: how many times each routine the spec names
+        /// was entered since power-on, which a state does not carry and a
+        /// resumed record needs for `on` pokes, `until.hit`, inputs clocked
+        /// by `at`, `tick.if` and `start`.
         #[arg(long = "save-state-at", num_args = 2, value_names = ["N", "FILE"])]
         save_state_at: Option<Vec<String>>,
         /// Resume the record from a state written by `--save-state-at`: the
@@ -1502,10 +1506,14 @@ enum Command {
         /// lines after it are those of the whole run. Exit 2 when the state
         /// is another ROM's or another version's, or when the spec depends
         /// on history the state does not carry (the message says which).
+        /// Reads `FILE.arrivals` when it exists, which lifts the refusal of
+        /// `on` pokes, `until.hit` above 1, an input clocked on another
+        /// routine than the tick's, `tick.if` and `start`.
         #[arg(long = "load-state", value_name = "FILE")]
         load_state: Option<PathBuf>,
         /// With `--load-state`: the number of the arrival the state stands
-        /// at (the `N` it was saved with).
+        /// at (the `N` it was saved with; default: the one in `FILE.arrivals`,
+        /// else 1).
         #[arg(long = "first-tick", value_name = "N", requires = "load_state")]
         first_tick: Option<u64>,
         /// Print the JSON Schema of the three kinds of line and exit — no
@@ -2579,7 +2587,7 @@ fn main() -> ExitCode {
                     audio_out: audio_out.as_deref(),
                     save_state_at: save_state_at.as_ref().map(|(n, p)| (*n, p.as_path())),
                     load_state: load_state.as_deref(),
-                    first_tick: first_tick.unwrap_or(1),
+                    first_tick,
                     sym: sym.as_deref(),
                     force_mapper: force_mapper.as_deref(),
                     force_region: force_region.as_deref(),

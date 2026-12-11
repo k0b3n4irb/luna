@@ -764,9 +764,9 @@ divergence of the game's state.
 | `--out <PATH>` | `-` | The record; `-` is stdout. |
 | `--shots-dir <DIR>` | `<OUT>.shots` | Where the `[shots]` pictures go. |
 | `--audio-out <FILE>` | — | A 16-bit stereo WAV of the sound of the `every_frame` pictures: the same frames, from the same anchor tick (see [a picture per frame](#a-picture-per-frame--every_frame)). Refused (exit 2) without `[shots] every_frame = true`. |
-| `--save-state-at <N> <FILE>` | — | Write the machine state at the `N`-th tick, at the point of its line (see [cutting a long run in two](#cutting-a-long-run-in-two----save-state-at-and---load-state)). The record is byte for byte the same with or without it. |
-| `--load-state <FILE>` | — | Resume the record from a state written by `--save-state-at`. Exit 2 when the state is another ROM's or another version's, or when the spec depends on history a state does not carry. |
-| `--first-tick <N>` | 1 | With `--load-state`: the number of the arrival the state stands at (the `N` it was saved with). |
+| `--save-state-at <N> <FILE>` | — | Write the machine state at the `N`-th tick, at the point of its line (see [cutting a long run in two](#cutting-a-long-run-in-two----save-state-at-and---load-state)). The record is byte for byte the same with or without it. It also writes `FILE.arrivals`, the arrival counts a resume needs. |
+| `--load-state <FILE>` | — | Resume the record from a state written by `--save-state-at`; reads `FILE.arrivals` when it exists. Exit 2 when the state is another ROM's or another version's, or when the spec depends on history neither the state nor its arrivals file carries. |
+| `--first-tick <N>` | the arrivals file's tick, else 1 | With `--load-state`: the number of the arrival the state stands at (the `N` it was saved with). |
 | `--schema` | — | Print the JSON Schema of the three kinds of line, and exit (no ROM needed). |
 | `--sym <PATH>` | `<ROM>.sym` | WLA-DX symbol file. |
 | `--force-mapper <M>` | auto | As in `state`. |
@@ -1012,16 +1012,17 @@ it is either carried or refused (exit 2, the message names the key):
   already in the machine and is skipped.
 - **`srm_in`** is not loaded: the state carries the cartridge RAM of its
   tick (a note says so).
-- **`input`** resumes when it counts the arrivals on the tick routine itself
-  (the default `at`) and the spec has no `tick.if` and no `start`: its
-  arrival numbers are then the tick numbers, which is what a state is given.
-  The first line's `in` field says what changed since the previous tick, as
-  in the whole run. Refused: an input counted by `frame` (the previous tick's
-  frame is not in a state), one with `N+K` entries (they schedule frames from
-  earlier arrivals), one counted by another routine or with `tick.if` or
-  `start` (its arrival numbers are not the tick numbers).
-- **A `poke` on an arrival** and **`until.hit` above 1** count arrivals from
-  the start of the record: refused. (`until.hit = 1` resumes.)
+- **`input`** resumes, without an arrivals file, when it counts the arrivals
+  on the tick routine itself (the default `at`) and the spec has no `tick.if`
+  and no `start`: its arrival numbers are then the tick numbers, which is
+  what a state is given. The first line's `in` field says what changed since
+  the previous tick, as in the whole run. Refused with or without the file:
+  an input counted by `frame` (the previous tick's frame is not in a state)
+  and one with `N+K` entries (they schedule frames from earlier arrivals).
+- **A `poke` on an arrival**, **`until.hit` above 1**, an input counted by
+  another routine, **`tick.if`** and **`start`** count arrivals from the
+  start of the record: refused without the arrivals file (the message says
+  so), resumed with it (next section). `until.hit = 1` resumes either way.
 - **`every_frame` pictures and `--audio-out`** resume when the anchor
   (`from_tick`) is the state's tick or later: the pictures and the sound are
   those of the whole run. A `from_tick` before the state is refused. The
@@ -1041,7 +1042,53 @@ error: image 1 of `every_frame`: frame 12001 is drawn from the frame in flight w
 
 The same options are the MCP `record_ticks` parameters `save_state_at` and
 `save_state_file`, and `resume_first_tick` (after a `load_state` of the
-state).
+state), with `resume_arrivals_file` for the arrivals file.
+
+#### The arrivals file — `FILE.arrivals`
+
+`--save-state-at N FILE` writes, beside the state, `FILE.arrivals`: JSON
+(`format = 1`, unknown keys refused when it is read) of how many times each
+routine the spec names was entered since power-on, taken at the same instant
+as the state. `--load-state FILE` reads it when it exists. With it a resumed
+record is the tail of the whole run for every spec the run itself accepts
+but an input counted by frame or with `N+K` entries: `[[poke]]` on arrivals
+(before and after the cut), `until.hit` above 1, an `input` clocked by `at`
+on any routine, `tick.if`, `start`.
+
+What it holds: `tick` (the number saved), `at` (the address the state stands
+on), `arrivals` (raw counts by address: the tick routine, each `on` poke's,
+the input clock, `start`, `until`), `start` and `until` (their matches, and
+whether `start` had opened), `pads` (the last mask written per port),
+`pokes` (the `on` pokes already written, in the state) and `fingerprint`
+(the `tick`, `start`, `until` and `input.at` fragments the counts mean
+something under).
+
+- **The saved arrival is counted, and replayed.** The counts include the
+  arrival the state stands on; the resumed run meets that arrival first and
+  does not count it again. An `on` poke whose arrival is the saved one is
+  already in the state; a `tick = N` poke with `N` the saved tick is written
+  after the state, so the resumed run writes it again, as the whole run did.
+- **Never guessed.** A resume is refused (exit 2) with the routine named
+  when its spec names one the saving spec did not ("poke on routine_b: the
+  arrivals file has no count for it"), when a fragment it uses says another
+  thing (a different `tick.if`, `start` or input clock), when the file is of
+  another tick than `--first-tick`, when a poke whose arrival is behind the
+  state was not in the saving spec, or when the state was saved on the
+  arrival that ended the record by `until`. Save the state again with the
+  routine in the spec.
+- A state with no `.arrivals` beside it (saved by an older luna) resumes as
+  before, with the refusals above.
+- A resumed record may save again (`--save-state-at` with `--load-state`):
+  the counts continue and the new file is the one a run from power-on would
+  have written at that tick.
+
+```
+$ luna ticks game.sfc --spec run.toml --out full.jsonl --save-state-at 40000 t40000.luna
+$ ls t40000.luna*
+t40000.luna  t40000.luna.arrivals
+$ luna ticks game.sfc --spec run.toml --out tail.jsonl --load-state t40000.luna
+$ diff <(tail -n +40001 full.jsonl) <(tail -n +2 tail.jsonl)      # the same lines
+```
 
 ### Comparing two records — `--compare`
 

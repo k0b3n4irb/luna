@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 
 use sha2::Digest;
 
+use crate::ticks_arrivals::{
+    ARRIVALS_FORMAT, ArrivalsStart, ArrivalsUntil, TickArrivals, arrivals_path, pc_key, poke_key,
+};
 use crate::{Emulator, Expression, InputScript, ScriptBound, WatchEvent};
 
 /// The `version` this build writes.
@@ -223,10 +226,12 @@ pub struct TickRecordOptions<'a> {
     /// Write the machine state (the blob of [`Emulator::save_state`]) to
     /// this file at the `N`-th tick, at the point of its line: just before
     /// the tick routine's first instruction. The record is not changed.
+    /// The arrival counts the state does not carry go beside it, in
+    /// [`arrivals_path`] of the file (see [`TickArrivals`]).
     pub save_state_at: Option<(u64, &'a Path)>,
     /// The machine the call starts from is a state saved at a tick (by
     /// `save_state_at`): the record resumes from it. See [`TickResume`].
-    pub resume: Option<TickResume>,
+    pub resume: Option<TickResume<'a>>,
 }
 
 /// A record resumed from a state saved at a tick arrival: the state was
@@ -238,10 +243,14 @@ pub struct TickRecordOptions<'a> {
 /// cannot say about the history before it, a resumed run refuses rather
 /// than guesses (see [`Emulator::record_ticks`]).
 #[derive(Debug, Clone, Copy)]
-pub struct TickResume {
+pub struct TickResume<'a> {
     /// The number of the arrival the state stands at (counted from 1, as
     /// the record's `t`).
     pub first_tick: u64,
+    /// The arrival counts written beside the state. With them a resume
+    /// honours `on` pokes, `until.hit` above 1, an input clocked on any
+    /// routine, `tick.if` and `start`; without them it refuses those.
+    pub arrivals: Option<&'a TickArrivals>,
 }
 
 /// How a record ended.
@@ -1021,6 +1030,16 @@ struct Recorder<'w> {
     /// `save_state_at`: the tick and the file, until it is written.
     save_at: Option<(u64, PathBuf)>,
     saved: bool,
+    /// Raw arrivals on every watched routine since the run began (seeded
+    /// from the sidecar on a resume), for the sidecar a save writes.
+    arrived: BTreeMap<u32, u64>,
+    /// The routine the current arrival is on.
+    cur_pc: u32,
+    /// A resume with a sidecar: the routine the state stands on. Its first
+    /// arrival is the saved one, already counted: replayed, not recounted.
+    replay: Option<u32>,
+    /// The spec fragments the counts mean something under.
+    fingerprint: BTreeMap<String, String>,
     /// A resumed run: the first frame count at which a picture is whole.
     /// The state's frame in flight was not composed if the run that saved
     /// it computed no pictures, and the frame after it is drawn over it.
@@ -1032,10 +1051,16 @@ struct Recorder<'w> {
 impl Recorder<'_> {
     /// Execution reached `pc`. Returns `true` to end the run.
     fn on_pc(&mut self, em: &mut Emulator, pc: u32) -> bool {
+        let replay = self.replay == Some(pc) && self.replay.take().is_some();
+        self.cur_pc = pc;
+        if !replay {
+            *self.arrived.entry(pc).or_insert(0) += 1;
+        }
         // Writes first: a tick on the same routine reads them.
         for p in &mut self.pokes {
             if let PokeWhen::Arrival { pc: at, hit, seen } = &mut p.when
                 && *at == pc
+                && !replay
             {
                 *seen += 1;
                 if *seen == *hit
@@ -1047,6 +1072,7 @@ impl Recorder<'_> {
             }
         }
         if !self.started
+            && !replay
             && let Some((start_pc, hit, cond)) = &self.start
             && *start_pc == pc
             && cond.as_ref().is_none_or(|c| em.arrival_holds(c, pc))
@@ -1059,7 +1085,7 @@ impl Recorder<'_> {
         let reached = self.until.as_ref().is_some_and(|(until_pc, _, cond)| {
             *until_pc == pc && cond.as_ref().is_none_or(|c| em.arrival_holds(c, pc))
         });
-        if reached {
+        if reached && !replay {
             self.until_matches += 1;
         }
         let end_now = reached
@@ -1169,6 +1195,44 @@ impl Recorder<'_> {
         }
     }
 
+    /// What the run has counted, for the file beside a saved state.
+    fn arrivals_sidecar(&self) -> TickArrivals {
+        TickArrivals {
+            format: ARRIVALS_FORMAT,
+            tick: self.t,
+            at: pc_key(self.cur_pc),
+            arrivals: self
+                .arrived
+                .iter()
+                .map(|(&pc, &n)| (pc_key(pc), n))
+                .collect(),
+            start: self.start.as_ref().map(|(pc, _, _)| ArrivalsStart {
+                pc: pc_key(*pc),
+                matches: self.start_matches,
+                started: self.started,
+            }),
+            until: self.until.as_ref().map(|(pc, _, _)| ArrivalsUntil {
+                pc: pc_key(*pc),
+                matches: self.until_matches,
+            }),
+            pads: self
+                .pads
+                .iter()
+                .map(|&(port, last)| (port.to_string(), last))
+                .collect(),
+            pokes: self
+                .pokes
+                .iter()
+                .filter(|p| p.done)
+                .filter_map(|p| match p.when {
+                    PokeWhen::Arrival { pc, hit, .. } => Some(poke_key(pc, hit, p.addr, &p.bytes)),
+                    PokeWhen::Tick(_) => None,
+                })
+                .collect(),
+            fingerprint: self.fingerprint.clone(),
+        }
+    }
+
     fn write_tick(&mut self, em: &mut Emulator) -> Result<(), String> {
         let t = self.t;
         if let Some((n, path)) = &self.save_at
@@ -1177,6 +1241,9 @@ impl Recorder<'_> {
             let blob = em.save_state().map_err(|e| e.to_string())?;
             std::fs::write(path, blob)
                 .map_err(|e| format!("save_state_at `{}`: {e}", path.display()))?;
+            // The counts the state does not carry, as of this same instant:
+            // the saved arrival is in them.
+            self.arrivals_sidecar().write(&arrivals_path(path))?;
             self.saved = true;
         }
         if let Some(f) = &mut self.frames
@@ -1319,15 +1386,62 @@ fn check_spec(spec: &TickSpec) -> Result<(), String> {
     Ok(())
 }
 
+/// The fragments of the spec the arrival counts are read under, as text:
+/// the same text from the same spec, so a resume can tell a spec that
+/// disagrees with the one that saved the state.
+fn spec_fingerprint(
+    spec: &TickSpec,
+    tick_pc: u32,
+    start: Option<&(u32, u64, Option<Expression>)>,
+    until: Option<&(u32, u64, Option<Expression>)>,
+    script: &InputScript,
+) -> BTreeMap<String, String> {
+    let cond = |c: &Option<String>| {
+        c.as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<String>()
+    };
+    let mut f = BTreeMap::new();
+    f.insert(
+        "tick".to_string(),
+        format!("pc={};if={}", pc_key(tick_pc), cond(&spec.tick.cond)),
+    );
+    if let (Some((pc, hit, _)), Some(s)) = (start, &spec.start) {
+        f.insert(
+            "start".to_string(),
+            format!("pc={};hit={hit};if={}", pc_key(*pc), cond(&s.cond)),
+        );
+    }
+    // `until.hit` is free to differ: the matches it counts do not depend on it.
+    if let (Some((pc, _, _)), Some(u)) = (until, &spec.until) {
+        f.insert(
+            "until".to_string(),
+            format!("pc={};if={}", pc_key(*pc), cond(&u.cond)),
+        );
+    }
+    if let Some(pc) = script.clock_pc() {
+        f.insert("input.at".to_string(), format!("pc={}", pc_key(pc)));
+    }
+    f
+}
+
 /// What a resumed record cannot honour, because the state does not carry
-/// the history it depends on: refused, never guessed.
+/// the history it depends on: refused, never guessed. With the arrivals
+/// file of the state (`covered`) what it counts is known; what it cannot
+/// give (an input clocked by frame, an `N+K` entry) is refused all the same.
 fn resume_checks(
     spec: &TickSpec,
     first_tick: u64,
     tick_pc: u32,
     until: Option<&(u32, u64, Option<Expression>)>,
     script: &InputScript,
+    covered: bool,
 ) -> Result<(), String> {
+    // Said with every refusal the arrivals file would lift.
+    const HINT: &str = "; or save the state again with this luna's `--save-state-at`, which \
+                        writes the arrival counts in a `.arrivals` file beside it (none was \
+                        found for this state)";
     if first_tick == 0 {
         return Err("first tick: ticks count from 1".to_string());
     }
@@ -1336,17 +1450,16 @@ fn resume_checks(
             "the state is at tick {first_tick}, past the {limit} ticks asked for"
         ));
     }
-    if spec.poke.iter().any(|p| p.on.is_some()) {
-        return Err(
+    if !covered && spec.poke.iter().any(|p| p.on.is_some()) {
+        return Err(format!(
             "a [[poke]] on an arrival counts arrivals from power-on, which a state does not \
-             say: use `tick`, or record from power-on"
-                .to_string(),
-        );
+             say: use `tick`, or record from power-on{HINT}"
+        ));
     }
-    if let Some(u) = until.filter(|u| u.1 > 1) {
+    if let Some(u) = until.filter(|u| u.1 > 1 && !covered) {
         return Err(format!(
             "until.hit {} counts arrivals from the start of the record, which a state does not \
-             say: use hit = 1, or record from power-on",
+             say: use hit = 1, or record from power-on{HINT}",
             u.1
         ));
     }
@@ -1363,18 +1476,19 @@ fn resume_checks(
     }
     if script.has_after() {
         return Err(
-            "an `N+K` input entry schedules frames from earlier arrivals, which a state does \
-             not say: record from power-on"
+            "an `N+K` input entry schedules frames from earlier arrivals, which a state does not \
+             say: record from power-on"
                 .to_string(),
         );
     }
-    if script.clock_pc() != Some(tick_pc) || spec.tick.cond.is_some() || spec.start.is_some() {
-        return Err(
+    if !covered
+        && (script.clock_pc() != Some(tick_pc) || spec.tick.cond.is_some() || spec.start.is_some())
+    {
+        return Err(format!(
             "an input resumes only when it counts the tick routine's arrivals with no `tick.if` \
              and no `start` (its arrival numbers are then the tick numbers, which is all a \
-             state is given): record from power-on"
-                .to_string(),
-        );
+             state is given): record from power-on{HINT}"
+        ));
     }
     Ok(())
 }
@@ -1470,22 +1584,131 @@ impl Emulator {
                 ));
             }
         }
+        // Every routine the record counts arrivals on, with the role the
+        // sidecar's refusals name it by. The start routine and the poke
+        // routines come first: an arrival shared with a tick writes and
+        // opens the record before it is read.
+        let mut watch: Vec<(u32, String)> = Vec::new();
+        if let (Some((pc, _, _)), Some(s)) = (&start, &spec.start) {
+            watch.push((*pc, format!("start `{}`", s.symbol)));
+        }
+        let on_pokes = spec
+            .poke
+            .iter()
+            .zip(&pokes)
+            .filter_map(|(sp, p)| match p.when {
+                PokeWhen::Arrival { pc, .. } => sp.on.as_ref().map(|on| (pc, on.symbol.as_str())),
+                PokeWhen::Tick(_) => None,
+            });
+        for (pc, symbol) in on_pokes {
+            watch.push((pc, format!("poke on `{symbol}`")));
+        }
+        watch.push((tick_pc, format!("tick `{}`", spec.tick.symbol)));
+        if let (Some((pc, _, _)), Some(u)) = (&until, &spec.until) {
+            watch.push((*pc, format!("until `{}`", u.symbol)));
+        }
+        if let Some(pc) = script.clock_pc() {
+            let at = spec.input.as_ref().or(spec.input2.as_ref());
+            let name = match at {
+                Some(TickInput::Table(t)) => t.at.clone(),
+                _ => None,
+            };
+            watch.push((
+                pc,
+                format!(
+                    "input clocked on `{}`",
+                    name.unwrap_or_else(|| spec.tick.symbol.clone())
+                ),
+            ));
+        }
+        let mut pcs: Vec<u32> = Vec::new();
+        for (pc, _) in &watch {
+            if !pcs.contains(pc) {
+                pcs.push(*pc);
+            }
+        }
+        let fingerprint = spec_fingerprint(spec, tick_pc, start.as_ref(), until.as_ref(), &script);
+        let mut arrived: BTreeMap<u32, u64> = pcs.iter().map(|&pc| (pc, 0)).collect();
+        let mut replay = None;
+        let mut start_seed = (0, false);
+        let mut until_seed = 0;
         if let Some(r) = options.resume {
-            resume_checks(spec, r.first_tick, tick_pc, until.as_ref(), &script)?;
+            let side = r.arrivals;
+            resume_checks(
+                spec,
+                r.first_tick,
+                tick_pc,
+                until.as_ref(),
+                &script,
+                side.is_some(),
+            )?;
             let before = r.first_tick - 1;
-            if !script.is_empty() {
-                // The arrivals counted are the ticks; the masks the pads
-                // held at the previous line are what the script gave them.
-                script.resume_at_arrival(before);
-                if before > 0 {
-                    for (port, last) in &mut pads {
-                        *last = Some(script.pad_mask_after(*port - 1, before));
+            if let Some(side) = side {
+                let ports: Vec<u8> = pads.iter().map(|p| p.0).collect();
+                side.check_resume(r.first_tick, tick_pc, &watch, &fingerprint, &ports)?;
+                for (pc, n) in &mut arrived {
+                    *n = side.count(*pc).unwrap_or(0);
+                }
+                replay = Some(tick_pc);
+                if start.is_some() {
+                    let st = side.start.as_ref().ok_or_else(|| {
+                        "start: the arrivals file carries no `start` state".to_string()
+                    })?;
+                    start_seed = (st.matches, st.started);
+                }
+                if until.is_some() {
+                    until_seed = side
+                        .until
+                        .as_ref()
+                        .ok_or_else(|| {
+                            "until: the arrivals file carries no `until` state".to_string()
+                        })?
+                        .matches;
+                }
+                if let Some(clock) = script.clock_pc() {
+                    // The saved arrival is counted in the file, and the run
+                    // replays it: the script stands one arrival before it.
+                    let raw = side.count(clock).unwrap_or(0);
+                    script.resume_at_arrival(raw - u64::from(clock == tick_pc));
+                }
+                for (port, last) in &mut pads {
+                    *last = side.pads.get(&port.to_string()).copied().flatten();
+                }
+                for p in &mut pokes {
+                    p.done = match &mut p.when {
+                        PokeWhen::Tick(n) => *n < r.first_tick,
+                        PokeWhen::Arrival { pc, hit, seen } => {
+                            *seen = side.count(*pc).unwrap_or(0);
+                            let behind = *hit <= *seen;
+                            if behind
+                                && !side.pokes.contains(&poke_key(*pc, *hit, p.addr, &p.bytes))
+                            {
+                                return Err(format!(
+                                    "poke at `{}` on arrival {hit}: that arrival is behind the \
+                                     state, and the spec that saved it did not have this poke, \
+                                     so it is not in the state; record from power-on",
+                                    p.at
+                                ));
+                            }
+                            behind
+                        }
+                    };
+                }
+            } else {
+                if !script.is_empty() {
+                    // The arrivals counted are the ticks; the masks the pads
+                    // held at the previous line are what the script gave them.
+                    script.resume_at_arrival(before);
+                    if before > 0 {
+                        for (port, last) in &mut pads {
+                            *last = Some(script.pad_mask_after(*port - 1, before));
+                        }
                     }
                 }
-            }
-            for p in &mut pokes {
-                // Written before the state was saved: it is in the machine.
-                p.done = matches!(p.when, PokeWhen::Tick(n) if n < r.first_tick);
+                for p in &mut pokes {
+                    // Written before the state was saved: it is in the machine.
+                    p.done = matches!(p.when, PokeWhen::Tick(n) if n < r.first_tick);
+                }
             }
         }
         if (spec.srm_in.is_some() || spec.srm_out.is_some()) && self.sram().is_empty() {
@@ -1609,32 +1832,16 @@ impl Emulator {
             snes.ppu.set_native_capture(true);
         }
 
-        // The start routine and the poke routines are watched first, so an
-        // arrival shared with a tick writes and opens the record before it
-        // is read.
-        let mut pcs = Vec::new();
-        if let Some((pc, _, _)) = start {
-            pcs.push(pc);
-        }
-        for pc in std::iter::once(tick_pc)
-            .chain(until.iter().map(|u| u.0))
-            .chain(pokes.iter().filter_map(|p| match p.when {
-                PokeWhen::Arrival { pc, .. } => Some(pc),
-                PokeWhen::Tick(_) => None,
-            }))
-        {
-            if !pcs.contains(&pc) {
-                pcs.push(pc);
-            }
-        }
         let mut rec = Recorder {
             tick_pc,
             tick_cond,
-            start_matches: 0,
-            started: start.is_none() || options.resume.is_some(),
+            start_matches: start_seed.0,
+            started: start.is_none()
+                || options.resume.is_some_and(|r| r.arrivals.is_none())
+                || start_seed.1,
             start,
             until,
-            until_matches: 0,
+            until_matches: until_seed,
             ended_by_until: false,
             zones,
             pokes,
@@ -1646,6 +1853,10 @@ impl Emulator {
             t: options.resume.map_or(0, |r| r.first_tick - 1),
             save_at: options.save_state_at.map(|(n, p)| (n, p.to_path_buf())),
             saved: false,
+            arrived,
+            cur_pc: tick_pc,
+            replay,
+            fingerprint,
             picture_floor: options.resume.map(|_| self.frame_count().unwrap_or(0) + 2),
             out,
             error: None,

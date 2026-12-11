@@ -2210,7 +2210,9 @@ pub struct RecordTicksParams {
     pub audio_out: Option<String>,
     /// Write the machine state (the blob of `save_state`) to
     /// `save_state_file` at this tick, just before the tick routine's first
-    /// instruction, without changing the record. Needs `save_state_file`.
+    /// instruction, without changing the record; the arrival counts a resume
+    /// needs go beside it, in `<save_state_file>.arrivals`. Needs
+    /// `save_state_file`.
     #[serde(default)]
     pub save_state_at: Option<u64>,
     /// Where `save_state_at` writes its state.
@@ -2222,6 +2224,12 @@ pub struct RecordTicksParams {
     /// the machine as it is, counting from tick 1.
     #[serde(default)]
     pub resume_first_tick: Option<u64>,
+    /// With `resume_first_tick`: the arrivals file written beside the state
+    /// by `save_state_at` (`<save_state_file>.arrivals`). With it, `on`
+    /// pokes, `until.hit` above 1, an input clocked by `at`, `tick.if` and
+    /// `start` resume; without it they are refused.
+    #[serde(default)]
+    pub resume_arrivals_file: Option<String>,
 }
 
 /// `record_ticks` result.
@@ -3895,6 +3903,18 @@ impl LunaServer {
         Parameters(params): Parameters<RecordTicksParams>,
     ) -> Result<rmcp::Json<RecordTicksResult>, ErrorData> {
         let shots_dir = params.shots_dir.as_deref().map(std::path::Path::new);
+        if params.resume_arrivals_file.is_some() && params.resume_first_tick.is_none() {
+            return Err(ErrorData::invalid_params(
+                "resume_arrivals_file goes with resume_first_tick".to_string(),
+                None,
+            ));
+        }
+        let arrivals = params
+            .resume_arrivals_file
+            .as_deref()
+            .map(|f| luna_api::TickArrivals::read(std::path::Path::new(f)))
+            .transpose()
+            .map_err(|e| ErrorData::invalid_params(e, None))?;
         let options = luna_api::TickRecordOptions {
             base_dir: std::path::Path::new("."),
             shots_dir,
@@ -3911,7 +3931,10 @@ impl LunaServer {
             },
             resume: params
                 .resume_first_tick
-                .map(|first_tick| luna_api::TickResume { first_tick }),
+                .map(|first_tick| luna_api::TickResume {
+                    first_tick,
+                    arrivals: arrivals.as_ref(),
+                }),
         };
         let mut em = self.emulator.lock().await;
         let (outcome, record) = if let Some(path) = &params.out {
